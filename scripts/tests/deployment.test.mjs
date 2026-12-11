@@ -40,7 +40,6 @@ test('staging application routes have paired mail and independent operator ident
   const billing = await config('billing');
   const subscribe = await config('subscribe');
   const ops = await config('subscribe.ops');
-  const production = await config('billing.production');
   const manifest = JSON.parse(await readFile(new URL('../../infra/subscribe-ops-staging-client.json', import.meta.url), 'utf8'));
   assert.equal(subscribe.vars.APPLICATIONS_ENABLED, 'true');
   assert.equal(ops.vars.APP_ROLE, 'ops');
@@ -52,8 +51,6 @@ test('staging application routes have paired mail and independent operator ident
   assert.deepEqual(billing.services.find(service => service.binding === 'NOTIFICATIONS'), {
     binding: 'NOTIFICATIONS', service: 'moesegfault-notifications-staging', entrypoint: 'NotificationsApi',
   });
-  assert.ok(!production.services?.some(service => service.binding === 'NOTIFICATIONS'));
-  assert.equal(production.vars.REQUESTABLE_PLAN_IDS, undefined);
   assert.equal(manifest.client_id, ops.vars.CLIENT_ID);
   assert.deepEqual(manifest.redirect_uris, [{ uri: `${ops.vars.APP_ORIGIN}/auth/callback`, match_mode: 'exact' }]);
   assert.equal(manifest.public_jwks[0].kid, ops.vars.CLIENT_KEY_ID);

@@ -8,8 +8,14 @@ import assert from 'node:assert/strict';
 
 const target = process.argv[2] ?? process.env.DEPLOYMENT_SMOKE_TARGET ?? 'staging';
 if (!['staging', 'production'].includes(target)) throw new Error('Smoke target must be staging or production.');
+const applicationMode = target === 'production' ? (process.env.PRODUCTION_APPLICATION_MODE ?? 'enabled') : 'enabled';
+if (!['enabled', 'paused'].includes(applicationMode)) throw new Error('Production application mode must be enabled or paused.');
 const suffix = target === 'staging' ? '-staging' : '';
-const endpoints = { billing: `https://billing${suffix}.moesegfault.dev`, subscribe: `https://subscribe${suffix}.moesegfault.dev` };
+const endpoints = {
+  billing: `https://billing${suffix}.moesegfault.dev`,
+  subscribe: `https://subscribe${suffix}.moesegfault.dev`,
+  ops: `https://subscribe-ops${suffix}.moesegfault.dev`,
+};
 
 /** Bound initial-domain DNS propagation and edge rollout retries to at most 90 seconds. */
 async function request(url, init = {}, retryStatus = () => false) {
@@ -44,16 +50,27 @@ assert.ok([200, 401].includes(session.status), 'Anonymous session is either safe
 const account = await request(`${endpoints.billing}/v1/me`);
 assert.equal(account.status, 401, 'Billing rejects missing subject credential');
 process.stdout.write(`${target} smoke passed: billing health, Subscribe HTML/CSP, guest session, protected billing.\n`);
-if (target === 'staging') {
-  const ops = 'https://subscribe-ops-staging.moesegfault.dev';
-  // The preceding BFF authenticates unknown /api paths before returning 404.
-  // A stale edge can therefore answer 401 or 404 during the cutover.
-  const available = await request(`${endpoints.subscribe}/api/applications/plans`, {}, status => status === 401 || status === 404);
-  assert.equal(available.status, 200, 'Application plan availability');
-  assert.ok((await available.json()).plan_ids.includes('agents-go'), 'Staging enables Agents applications');
-  assert.equal((await request(`${endpoints.subscribe}/api/applications`)).status, 401, 'Applications require a customer session');
-  assert.equal((await request(`${ops}/healthz`)).status, 200, 'Ops health');
-  assert.equal((await request(`${ops}/api/ops/applications`)).status, 401, 'Ops review requires an operator session');
-  assert.equal((await request(`${endpoints.billing}/v1/ops/applications`)).status, 401, 'Billing independently protects Ops routes');
-  process.stdout.write('staging application smoke passed: eligible plans, Ops health and protected customer/approval surfaces.\n');
+
+// Previous versions authenticate unknown /api paths before returning 404.
+const available = await request(`${endpoints.subscribe}/api/applications/plans`, {}, status => status === 401 || status === 404);
+assert.equal(available.status, 200, 'Application plan availability');
+const plans = (await available.json()).plan_ids;
+if (applicationMode === 'paused') {
+  assert.deepEqual(plans, [], 'Paused Subscribe keeps the legacy homepage');
+  const direct = await request(`${endpoints.billing}/v1/applications/plans`, {}, status => status === 404);
+  assert.equal(direct.status, 200, 'Billing application route is ready');
+  assert.deepEqual((await direct.json()).plan_ids, [], 'Paused Billing keeps direct application intake closed');
+} else {
+  assert.ok(plans.includes('agents-go'), `${target} enables Agents applications`);
 }
+assert.equal((await request(`${endpoints.subscribe}/api/applications`)).status, 401, 'Applications require a customer session');
+assert.equal((await request(`${endpoints.ops}/healthz`)).status, 200, 'Ops health');
+assert.equal((await request(`${endpoints.ops}/api/ops/applications`)).status, 401, 'Ops review requires an operator session');
+assert.equal((await request(`${endpoints.billing}/v1/ops/applications`)).status, 401, 'Billing independently protects Ops routes');
+const post = { method: 'POST' };
+assert.equal((await request(`${endpoints.subscribe}/api/activate`, post)).status, 401, 'Legacy customer activation requires a session');
+assert.equal((await request(`${endpoints.billing}/v1/activations`, post)).status, 401, 'Legacy activation requires an Identity token');
+const issuance = await request(`${endpoints.billing}/v1/admin/activation-codes`, post);
+assert.equal(issuance.status, 401, 'Legacy issuance requires the existing administrator credential');
+assert.equal((await issuance.json()).error_code, 'invalid_admin_key', 'Legacy issuance retains its error contract');
+process.stdout.write(`${target} application smoke passed: intake ${applicationMode}, protected review and legacy activation boundaries.\n`);

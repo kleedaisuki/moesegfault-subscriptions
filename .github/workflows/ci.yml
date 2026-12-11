@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       delivery:
-        description: Verify artifact or deploy staging (never production)
+        description: Verify, deploy staging, or explicitly promote an accepted artifact to production
         required: true
         type: choice
         default: verify-only
@@ -17,6 +17,12 @@ on:
         description: Successful staging run whose verified artifact is promoted without rebuilding
         required: false
         type: string
+      production_application_mode:
+        description: Production application intake (paused keeps the legacy homepage while Ops is verified)
+        required: false
+        type: choice
+        default: enabled
+        options: [enabled, paused]
 
 permissions:
   contents: read
@@ -218,6 +224,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PRODUCTION_DEPLOY_CONFIRM: production-only
+          PRODUCTION_APPLICATION_MODE: ${{ inputs.production_application_mode || 'enabled' }}
         run: |
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Production deployment credentials are unavailable'; exit 1; }
           (cd .temp/release && sha256sum -c staging.tar.gz.sha256)

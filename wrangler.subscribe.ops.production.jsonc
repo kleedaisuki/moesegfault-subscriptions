@@ -1,0 +1,46 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "moesegfault-subscribe-ops",
+  "main": "./crates/subscribe/build/worker/shim.mjs",
+  "compatibility_date": "2026-09-15",
+  "workers_dev": false,
+  "preview_urls": false,
+  "minify": true,
+  "routes": [
+    { "pattern": "subscribe-ops.moesegfault.dev", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./apps/subscribe/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
+  "vars": {
+    "ENVIRONMENT": "production",
+    "APP_ROLE": "ops",
+    "ISSUER": "https://identity.moesegfault.dev",
+    "CLIENT_ID": "subscribe-ops",
+    "CLIENT_KEY_ID": "subscribe-ops-production-20261211",
+    "APP_ORIGIN": "https://subscribe-ops.moesegfault.dev",
+    "RETURN_URL_ALLOWLIST": "[]"
+  },
+  "d1_databases": [
+    {
+      "binding": "SESSIONS",
+      "database_name": "moesegfault-subscribe-ops-production",
+      "database_id": "bea1cbca-99a5-4bf1-99eb-17a895193d98",
+      "migrations_dir": "migrations/subscribe"
+    }
+  ],
+  "services": [
+    { "binding": "BILLING", "service": "moesegfault-billing" }
+  ],
+  "observability": {
+    "enabled": false,
+    "redact_query_string": true,
+    "logs": { "enabled": false, "head_sampling_rate": 1, "invocation_logs": false },
+    "traces": { "enabled": false },
+    "issues": { "enabled": false }
+  },
+  "logpush": false
+}

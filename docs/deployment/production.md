@@ -1,5 +1,8 @@
 # Production promotion
 
+For the application-first Subscribe rollout, see the
+[production application release runbook](production-subscription-applications.md).
+
 ## Authorized subscription experience and Agents return release — 2026-10-24
 
 The owner explicitly requested publication and confirmed that the complete Agents

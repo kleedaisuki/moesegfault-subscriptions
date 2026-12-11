@@ -99,7 +99,7 @@ test('documented Issues section absence is off only with explicit root Logs and 
 test('production capture readback selects only production names and rejects unknown realms',async()=>{
   const {fetcher,requests}=provider(()=>{},'production');
   const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'production',includeOps:true});
-  assert.equal(rows.length,2);
+  assert.deepEqual(rows.map(row=>row.service),['billing','subscribe','subscribe-ops']);
   assert.ok(requests.every(row=>!row.url.includes('-staging')));
   await assert.rejects(()=>verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'unknown'}),/realm unverified/);
 });
