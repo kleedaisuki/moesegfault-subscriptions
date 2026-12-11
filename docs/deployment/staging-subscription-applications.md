@@ -50,3 +50,33 @@ the staging binding config while keeping the route variables and Ops deployment.
 Set Subscribe `APPLICATIONS_ENABLED=false` to restore the previous homepage. The
 queue, existing application history, and legacy activation remain available; keep
 the new runtime through settlement of already-created applications and mail events.
+
+## Accepted staging release — 2026-12-11 Asia/Singapore
+
+[Staging run 48784136396](https://github.com/kleedaisuki/moesegfault-subscriptions/actions/runs/48784136396)
+passed packaging, version/capture readback and public smoke at 20:39 Singapore
+time. It served source `f9f076448212f2fa0676da012e75c725e7997270` and selected only
+staging Workers. The [first run](https://github.com/kleedaisuki/moesegfault-subscriptions/actions/runs/48783038772)
+finished uploading the same application runtime but failed smoke on an old edge
+returning 401 for a then-unknown public plans route. Its successor adds a bounded
+readiness retry for that old edge response and still requires the live catalog.
+
+One owned, administratively provisioned staging applicant and a separate temporary
+reviewer signed in to the real Identity over passkeys. The new Agents Go application
+first appeared as pending with no active grant. Billing handed off its notification
+on attempt 1; the staging Notifications data independently recorded native provider
+acceptance (`sent`) on attempt 1. Independent inbox placement remains unverified;
+the reviewer opened the exact expected authenticated deep link, rather than a link
+read from a mailbox. Opening as a guest left the application pending.
+
+The reviewer approved in the live Ops UI. A repeated approval returned the same
+receipt. The applicant read one active 30-day Agents Go grant from the real Billing
+account, matching the approval receipt. The same applicant then followed the
+actual Agents Manage subscription and return actions and saw the same account on
+Go. The existing `/#activate` UI was still reachable; the compiled local Billing
+runtime separately redeemed an old code against the same subscription and preserved
+its immutable receipts. Synthetic passkeys cover actual hosted login, not actual
+staging account registration or inbox verification. The two test principals were
+suspended and the temporary reviewer was removed from the staging roster. Evidence
+excludes test credentials and principal identifiers. See the
+[browser driver](staging-application-journey.md) for the two-person acceptance path.

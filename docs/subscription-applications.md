@@ -1,8 +1,9 @@
 # Subscription applications
 
-Status: proposed, 2026-12-11. Supersedes the grant desk's manual-first workflow,
-while retaining its fulfillment and compatibility contracts. The deployed portal
-still follows [Subscribe UI integration](subscribe-ui.md).
+Status: implemented and deployed to staging on 2026-12-11. Supersedes the grant
+desk's manual-first workflow while retaining its fulfillment and compatibility
+contracts. See [Subscribe UI integration](subscribe-ui.md) and the
+[staging acceptance record](deployment/staging-subscription-applications.md).
 
 ## Decision
 
