@@ -1,4 +1,5 @@
 //! Subscribe's same-origin BFF: opaque browser sessions and server-held OAuth tokens.
+mod applications;
 mod crypto;
 mod oidc;
 mod policy;
@@ -84,7 +85,8 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != account {
         return problem(503, "configuration_error", "Service unavailable.");
     }
-    response.headers_mut().set("Content-Security-Policy",&format!("default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' {account}"))?;
+    let frame_ancestors = format!("'self' {account}");
+    response.headers_mut().set("Content-Security-Policy",&format!("default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors {frame_ancestors}"))?;
     Ok(response)
 }
 
@@ -112,45 +114,46 @@ async fn route(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
             Err(_) => login_failure(env, None, None, "login_failed"),
         };
     }
-    if req.method() == Method::Get && path == "/api/catalog" {
-        return proxy(&mut req, env, ctx, None, "/v1/plans").await;
+    if req.method() == Method::Get {
+        match path {
+            "/api/catalog" => return proxy(&mut req, env, ctx, None, "/v1/plans").await,
+            "/api/applications/plans" => {
+                if !applications_enabled(env) {
+                    return Response::from_json(&json!({"plan_ids":[]}));
+                }
+                return proxy(&mut req, env, ctx, None, "/v1/applications/plans").await;
+            }
+            _ => {}
+        }
     }
     if !path.starts_with("/api/") && !path.starts_with("/auth/") {
         if path == "/account" && query(&url, "reconnect")? == Some("1".into()) {
             return redirect(&format!("{app}{ACCOUNT_RECONNECT_LOGIN}"));
         }
-        let response = env
-            .get_binding::<Fetcher>("ASSETS")?
-            .fetch_request(req)
-            .await?;
-        // Fetched response headers are immutable. workers-rs Headers::clone constructs
-        // new platform Headers, retaining cache metadata without buffering the body.
-        let headers = response.headers().clone();
-        return Ok(response.with_headers(headers));
+        return assets(req, env).await;
     }
     let session = store::session(&req, env, now).await?;
     if req.method() == Method::Get && path == "/api/session" {
-        let incoming = query(&url, "return_to")?;
-        let allowlist: Vec<String> =
-            serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
-        if incoming
-            .as_ref()
-            .is_some_and(|v| !policy::return_allowed(v, &allowlist))
-        {
-            return problem(400, "invalid_return_url", "Invalid destination.");
-        }
-        return Response::from_json(&match session {
-            None => json!({"authenticated":false}),
-            Some(s) => {
-                json!({"authenticated":true,"csrfToken":s.csrf,"user":{"sub":s.subject,"name":s.name},"returnTo":incoming.or(s.return_to)})
-            }
-        });
+        return session_response(session, env, &url);
     }
     let Some(session) = session else {
         return problem(401, "authentication_required", "Sign in to continue.");
     };
     if req.method() != Method::Get && !csrf_valid(&req, &app, &session.csrf)? {
         return problem(403, "csrf_failed", "Refresh this page and try again.");
+    }
+    if path == "/api/applications" && req.method() == Method::Post && !applications_enabled(env) {
+        return problem(
+            503,
+            "applications_paused",
+            "New applications are temporarily paused.",
+        );
+    }
+    if let Some(upstream) = applications::application_path(path, req.method()) {
+        return proxy(&mut req, env, ctx, Some(&session), &upstream).await;
+    }
+    if req.method() == Method::Post && path == "/auth/logout" {
+        return logout(&session, env).await;
     }
     if let Some(upstream) = amail_authorization_path(path, req.method()) {
         return proxy(&mut req, env, ctx, Some(&session), &upstream).await;
@@ -163,20 +166,62 @@ async fn route(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
         (Method::Post, "/api/activate") => {
             proxy(&mut req, env, ctx, Some(&session), "/v1/activations").await
         }
-        (Method::Post, "/auth/logout") => {
-            env.d1("SESSIONS")?
-                .prepare("DELETE FROM subscribe_sessions WHERE session_hash=?1")
-                .bind(&[session.session_hash.into()])?
-                .run()
-                .await?;
-            let mut response = Response::from_json(&json!({"ok":true}))?;
-            response
-                .headers_mut()
-                .append("Set-Cookie", &session_cookie("", 0))?;
-            Ok(response)
-        }
         _ => problem(404, "not_found", "Not found."),
     }
+}
+
+fn applications_enabled(env: &Env) -> bool {
+    env.var("APPLICATIONS_ENABLED")
+        .is_ok_and(|enabled| enabled.to_string() == "true")
+}
+
+async fn assets(req: Request, env: &Env) -> Result<Response> {
+    let response = env
+        .get_binding::<Fetcher>("ASSETS")?
+        .fetch_request(req)
+        .await?;
+    // Platform asset response headers are immutable; the clone retains cache metadata.
+    let headers = response.headers().clone();
+    Ok(response.with_headers(headers))
+}
+
+fn session_response(
+    session: Option<store::Session>,
+    env: &Env,
+    url: &url::Url,
+) -> Result<Response> {
+    let incoming = query(url, "return_to")?;
+    let allowlist: Vec<String> =
+        serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
+    if incoming
+        .as_ref()
+        .is_some_and(|value| !policy::return_allowed(value, &allowlist))
+    {
+        return problem(400, "invalid_return_url", "Invalid destination.");
+    }
+    let body = match session {
+        None => json!({"authenticated":false}),
+        Some(s) => json!({
+            "authenticated":true,
+            "csrfToken":s.csrf,
+            "user":{"sub":s.subject,"name":s.name},
+            "returnTo":incoming.or(s.return_to)
+        }),
+    };
+    Response::from_json(&body)
+}
+
+async fn logout(session: &store::Session, env: &Env) -> Result<Response> {
+    env.d1("SESSIONS")?
+        .prepare("DELETE FROM subscribe_sessions WHERE session_hash=?1")
+        .bind(&[session.session_hash.clone().into()])?
+        .run()
+        .await?;
+    let mut response = Response::from_json(&json!({"ok":true}))?;
+    response
+        .headers_mut()
+        .append("Set-Cookie", &session_cookie("", 0))?;
+    Ok(response)
 }
 
 /// Raw request metadata is never persisted; closed typed spans expire after seven days.
@@ -481,11 +526,15 @@ fn amail_authorization_path(path: &str, method: Method) -> Option<String> {
     }
 }
 
+fn login_path_allowed(path: &str) -> bool {
+    matches!(path, "/" | "/account") || hosted_authorization_path(path)
+}
+
 /// Create browser-bound PKCE state; external continuation is data for the UI, never callback redirect.
 async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
     let url = req.url()?;
     let path = query(&url, "path")?.unwrap_or_else(|| "/".into());
-    if !matches!(path.as_str(), "/" | "/account") && !hosted_authorization_path(&path) {
+    if !login_path_allowed(&path) {
         return problem(400, "invalid_return_path", "Invalid destination.");
     }
     let return_to = query(&url, "return_to")?;
@@ -519,6 +568,11 @@ async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
             }
             destination.query_pairs_mut().append_pair(key, &value);
         }
+    }
+    if path == "/account" && query(&url, "view")?.as_deref() == Some("activate") {
+        destination
+            .query_pairs_mut()
+            .append_pair("view", "activate");
     }
     let local_path = format!(
         "{}{}",
@@ -639,25 +693,38 @@ async fn finish_callback(
     if principal.subject != access.subject {
         return problem(401, "subject_mismatch", "Sign in again.");
     }
-    let expires = session_expiry(
-        crypto::verified_exp(&tokens.id_token)?,
-        crypto::verified_exp(&tokens.access_token)?,
-        now,
-    );
+    let claims = crypto::verified_claims(&tokens.id_token)?;
+    let id_expiry = claims["exp"]
+        .as_i64()
+        .ok_or_else(|| Error::RustError("invalid token expiry".into()))?;
+    let expires = session_expiry(id_expiry, crypto::verified_exp(&tokens.access_token)?, now);
     if expires <= now {
         return problem(401, "session_expired", "Sign in again.");
     }
     let id = crypto::random()?;
     let csrf = crypto::random()?;
-    let claims = crypto::verified_claims(&tokens.id_token)?;
     let name = claims["name"]
         .as_str()
         .or_else(|| claims["preferred_username"].as_str())
         .filter(|v| !v.is_empty() && v.chars().count() <= 160 && !v.chars().any(char::is_control))
         .map(JsValue::from_str)
         .unwrap_or(JsValue::NULL);
-    env.d1("SESSIONS")?.prepare("INSERT INTO subscribe_sessions(session_hash,subject,name,access_token,csrf,return_to,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")
-        .bind(&[crypto::hash(&id).into(),principal.subject.into(),name,tokens.access_token.into(),csrf.into(),tx.return_to.as_deref().map(JsValue::from_str).unwrap_or(JsValue::NULL),JsValue::from_f64(expires as f64)])?.run().await?;
+    let db = env.d1("SESSIONS")?;
+    db.prepare("INSERT INTO subscribe_sessions(session_hash,subject,name,access_token,csrf,return_to,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+        .bind(&[
+            crypto::hash(&id).into(),
+            principal.subject.into(),
+            name,
+            tokens.access_token.into(),
+            csrf.into(),
+            tx.return_to
+                .as_deref()
+                .map(JsValue::from_str)
+                .unwrap_or(JsValue::NULL),
+            JsValue::from_f64(expires as f64),
+        ])?
+        .run()
+        .await?;
     // Reauthentication replaces the browser's prior session rather than leaving a live orphan.
     if let Some(old) = store::cookie(req, "__Host-subscribe-session")? {
         env.d1("SESSIONS")?
@@ -732,9 +799,7 @@ fn portal_location(
 ) -> Result<url::Url> {
     let path = path.filter(|path| policy::local_path(path)).unwrap_or("/");
     let mut destination = url::Url::parse(&format!("{app}{path}"))?;
-    if !matches!(destination.path(), "/" | "/account")
-        && !hosted_authorization_path(destination.path())
-    {
+    if !login_path_allowed(destination.path()) {
         destination.set_path("/");
         destination.set_query(None);
     }
@@ -784,7 +849,7 @@ async fn proxy(
         {
             return problem(415, "unsupported_media_type", "Use JSON.");
         }
-        if path == "/v1/activations" {
+        if matches!(path, "/v1/activations" | "/v1/applications") {
             let key = req.headers().get("Idempotency-Key")?.unwrap_or_default();
             if !policy::idempotency_key(&key) {
                 return problem(
@@ -1218,5 +1283,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(query(&unregistered, "return_to").unwrap(), None);
+    }
+
+    #[test]
+    fn retired_review_destinations_are_not_customer_login_paths() {
+        let origin = "https://subscribe.example";
+        assert!(login_path_allowed("/account"));
+        let activation =
+            portal_location(origin, Some("/account?view=activate"), None, &[]).unwrap();
+        assert_eq!(activation.path(), "/account");
+        assert_eq!(
+            query(&activation, "view").unwrap().as_deref(),
+            Some("activate")
+        );
+        for path in ["/ops", "/applications/abcdefghijklmnopqrstuvwxyzABCD01"] {
+            assert!(!login_path_allowed(path));
+            let fallback = portal_location(origin, Some(path), None, &[]).unwrap();
+            assert_eq!(fallback.path(), "/");
+        }
     }
 }

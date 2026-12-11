@@ -1,5 +1,30 @@
 # Subscribe UI integration
 
+## Application-first portal
+
+An enabled customer BFF advertises available paid applications through
+`GET /api/applications/plans`. A nonempty registry makes the root a browsable,
+application-first entry point. Empty or absent registry responses retain the
+legacy portal; service failures still leave account management accessible and
+give a retry. `/products` remains a public, catalog-only view, and the Account
+iframe remains read-only. Signed-in `/account` keeps owned subscriptions,
+application history, billing details, and code redemption separate.
+
+An authenticated applicant explicitly confirms the plan. A transport failure
+reuses the same submission intent (account- and plan-scoped in the tab), and
+observing the corresponding pending application also acknowledges completion.
+Refreshing application history also refreshes the owned subscription list after
+approval. Legacy `/#activate` links retain the original app handoff and select
+the existing form on `/account`. The staging BFF carries its bounded activation
+view through SSO; app continuation remains independently allowlisted server-side.
+
+`scripts/tests/customer-application-browser.mjs` exercises the compiled portal
+against the synthetic Billing fixture: public selection, recovery from lost
+acknowledgement, status versus actual ownership, renewal/withdrawal, and the
+legacy activation link. `scripts/tests/browser-redesign.mjs` still exercises the
+legacy portal when the application registry is disabled. Neither fixture replaces
+the live staging Decisions email and approval acceptance journey.
+
 ## Scope and trust boundaries
 
 `apps/subscribe` is a React 19 + TypeScript frontend delivered as the Rust

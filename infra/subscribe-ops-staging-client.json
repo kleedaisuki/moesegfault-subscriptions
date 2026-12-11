@@ -1,0 +1,28 @@
+{
+  "client_id": "subscribe-ops-staging",
+  "display_name": "moeSegFault Subscribe Ops",
+  "client_type": "confidential",
+  "token_endpoint_auth_method": "private_key_jwt",
+  "sector_identifier": "subscribe-ops-staging.moesegfault.dev",
+  "subject_salt_revision": 1,
+  "redirect_uris": [
+    {
+      "uri": "https://subscribe-ops-staging.moesegfault.dev/auth/callback",
+      "match_mode": "exact"
+    }
+  ],
+  "scopes": [
+    "openid",
+    "profile"
+  ],
+  "public_jwks": [
+    {
+      "kty": "RSA",
+      "n": "rUd6oumiXoOX9OTiytDzXABc6WTjLA5_MYzYENUZRvssNqsnATI14bRywaHk29P26GBlvT4n0Vv37__pRX9fhhgFBytS1dR40MR8qgx2DdvBJkSGbmf3yQm23lrwGB8xyXA7KNGIsLdCLN9DUBWBgfQwMCwa0akQETWH8lbF-WgyrcOLgVfHnizlBsB8E3jeGDEwC5kJHPpIQf2ej46-aLtK-xYdtjr-37A7EYs6I5_zoHFO6fqulVxlxMQCnCWCVYOQf5_XWtlrPetvdoPDcS6hikA2V_lQ_k4kNc6SzA27Haa_qwkQrrseK3dlbBjicZzaV7cFN0GJsOFpiOcsXw",
+      "e": "AQAB",
+      "alg": "RS256",
+      "use": "sig",
+      "kid": "subscribe-ops-staging-20261211"
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 
 See the [staging acceptance report](validation/staging-e2e-2026-10-05.md) for the staging end-to-end result. Production credential setup is separate; availability follows the deployment release record, not local administrator initialization.
 
+This document describes the deployed CLI. The [grant desk proposal](subscription-grant-desk.md) describes the browser workflow that would replace it for routine issuance.
+
 ## Setup
 
 Run `node scripts/admin-key.mjs --init` once. It generates 32 random bytes in the ignored repository-local `.secrets/billing-admin-key`. The create-only command never rotates an existing key. POSIX permissions are owner-only; Windows removes inherited ACLs and grants the current user full control. Neither the human nor an agent needs to inspect the value.

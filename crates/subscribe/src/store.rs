@@ -51,8 +51,11 @@ pub async fn session(req: &Request, env: &Env, now: i64) -> Result<Option<Sessio
     let Some(id) = cookie(req, "__Host-subscribe-session")? else {
         return Ok(None);
     };
-    env.d1("SESSIONS")?.prepare("SELECT session_hash,subject,name,access_token,csrf,return_to FROM subscribe_sessions WHERE session_hash=?1 AND expires_at>?2")
-        .bind(&[hash(&id).into(), JsValue::from_f64(now as f64)])?.first(None).await
+    let db = env.d1("SESSIONS")?;
+    db.prepare("SELECT session_hash,subject,name,access_token,csrf,return_to FROM subscribe_sessions WHERE session_hash=?1 AND expires_at>?2")
+        .bind(&[hash(&id).into(), JsValue::from_f64(now as f64)])?
+        .first(None)
+        .await
 }
 
 /// Consume an authorization attempt once, atomically and only for its bound browser.

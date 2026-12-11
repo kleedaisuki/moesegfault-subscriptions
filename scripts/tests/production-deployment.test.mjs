@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { acceptedArtifact } from '../deployment-accepted-artifact.mjs';
+import { applicationModeFor } from '../deployment-application-mode.mjs';
 import { validateCatalog } from '../deployment-plans.mjs';
 
 test('production bindings cannot point at staging data, issuer, audience, service, or frame origin', async () => {
@@ -39,6 +40,61 @@ test('production client public registration matches its isolated BFF configurati
   assert.equal(manifest.public_jwks[0].kid, 'subscribe-production-20261005');
   assert.deepEqual(manifest.redirect_uris, [{ uri: 'https://subscribe.moesegfault.dev/auth/callback', match_mode: 'exact' }]);
   for (const key of manifest.public_jwks) for (const field of ['d', 'p', 'q', 'dp', 'dq', 'qi']) assert.equal(key[field], undefined);
+});
+
+test('production applications use production Decisions and preserve customer and legacy mail contracts', async () => {
+  const load = async path => JSON.parse(await readFile(new URL(`../../${path}`, import.meta.url), 'utf8'));
+  const billing = await load('wrangler.billing.production.jsonc');
+  const subscribe = await load('wrangler.subscribe.production.jsonc');
+  const plans = JSON.parse(billing.vars.PLAN_REGISTRY_JSON);
+  assert.equal(subscribe.vars.APPLICATIONS_ENABLED, 'true');
+  assert.equal(billing.vars.APPLICATION_SUBMISSIONS_ENABLED, 'true');
+  assert.equal(billing.vars.SUBSCRIBE_CLIENT_ID, subscribe.vars.CLIENT_ID);
+  assert.deepEqual(JSON.parse(billing.vars.REQUESTABLE_PLAN_IDS), plans.filter(plan => plan.active && plan.id !== 'amail-free').map(plan => plan.id));
+  assert.equal(billing.main, './crates/billing/entry.mjs');
+  assert.deepEqual(billing.services, [
+    { binding: 'NOTIFICATIONS', service: 'moesegfault-notifications', entrypoint: 'NotificationsApi' },
+    { binding: 'DECISIONS', service: 'moesegfault-decisions', entrypoint: 'DecisionsApi' },
+  ]);
+  assert.deepEqual(billing.send_email, [{ name: 'EMAIL', allowed_sender_addresses: ['subscribe@moesegfault.dev'] }]);
+  assert.equal(billing.vars.EMAIL_FROM_ADDRESS, 'subscribe@moesegfault.dev');
+  assert.deepEqual(billing.triggers.crons, ['* * * * *']);
+  for (const name of ['APPLICATION_MAIL_OUTBOX_KEY', 'OPS_APP_ORIGIN', 'OPS_CLIENT_ID']) assert.equal(billing.vars[name], undefined);
+  await assert.rejects(load('wrangler.subscribe.ops.production.jsonc'), { code: 'ENOENT' });
+});
+
+test('each realm can wire Decisions with both customer application entry points paused', async () => {
+  const [workflow, release, smoke] = await Promise.all([
+    readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8'),
+    readFile(new URL('../deployment-release.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../deployment-smoke.mjs', import.meta.url), 'utf8'),
+  ]);
+  assert.match(workflow, /staging_application_mode:[\s\S]+options: \[enabled, paused\]/);
+  assert.match(workflow, /production_application_mode:[\s\S]+options: \[enabled, paused\]/);
+  assert.ok(workflow.includes("STAGING_APPLICATION_MODE: \${{ inputs.staging_application_mode || 'enabled' }}"));
+  assert.ok(workflow.includes("PRODUCTION_APPLICATION_MODE: \${{ inputs.production_application_mode || 'enabled' }}"));
+  assert.equal(applicationModeFor('production', { STAGING_APPLICATION_MODE: 'paused' }), 'enabled');
+  assert.equal(applicationModeFor('staging', { STAGING_APPLICATION_MODE: 'paused' }), 'paused');
+  assert.equal(applicationModeFor('production', { PRODUCTION_APPLICATION_MODE: 'paused' }), 'paused');
+  assert.equal(applicationModeFor('staging', { PRODUCTION_APPLICATION_MODE: 'paused' }), 'enabled');
+  assert.throws(() => applicationModeFor('staging', { STAGING_APPLICATION_MODE: 'unknown' }), /STAGING_APPLICATION_MODE/);
+  assert.match(release, /const serviceNames = \['billing', 'subscribe'\]/);
+  assert.match(release, /'paused' && service === 'billing'\) overrides\.push\('--var', 'APPLICATION_SUBMISSIONS_ENABLED:false'\)/);
+  assert.match(release, /'paused' && service === 'subscribe'\) overrides\.push\('--var', 'APPLICATIONS_ENABLED:false'\)/);
+  assert.match(smoke, /'Paused Subscribe keeps the legacy homepage'/);
+  assert.match(smoke, /'Paused Billing keeps direct application intake closed'/);
+});
+
+test('promotion only accepts artifacts that package the private Billing entrypoint before deploying or provisioning secrets', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /tar -czf [^\n]+ crates\/billing\/entry\.mjs/);
+  const production = workflow.slice(workflow.indexOf('  production:\n'));
+  const staging = workflow.slice(workflow.indexOf('  staging:\n'), workflow.indexOf('  capture_readback:\n'));
+  for (const [phase, deploy] of [[staging, 'npm run deploy:staging'], [production, 'Provision independent production amail service capability']]) {
+    const memberCheck = phase.indexOf("tar -tzf .temp/release/staging.tar.gz | grep -Fx 'crates/billing/entry.mjs'");
+    assert.ok(memberCheck > phase.indexOf('sha256sum -c staging.tar.gz.sha256'));
+    assert.ok(memberCheck < phase.indexOf(deploy));
+  }
 });
 
 test('promotion rejects unrelated, failed, expired, and never-deployed staging artifacts', () => {

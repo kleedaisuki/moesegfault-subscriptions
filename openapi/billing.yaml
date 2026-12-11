@@ -126,6 +126,67 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}
         '401': {$ref: '#/components/responses/Problem'}
         '409': {$ref: '#/components/responses/Problem'}
+  /v1/applications/plans:
+    get:
+      operationId: listApplicationPlans
+      security: []
+      responses:
+        '200':
+          description: Active plan IDs currently open for applications in this environment
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plan_ids]
+                properties:
+                  plan_ids: {type: array, items: {type: string}}
+  /v1/applications:
+    get:
+      operationId: listSubscriptionApplications
+      description: Requires an Identity access token issued to Subscribe. Lists this account's applications.
+      responses:
+        '200': {$ref: '#/components/responses/Applications'}
+        '401': {$ref: '#/components/responses/Problem'}
+    post:
+      operationId: submitSubscriptionApplication
+      description: Applies for the current plan terms and queues a private Decisions review for the administrator by email. Entitlements are granted after approval and are visible on the application and the account.
+      parameters:
+        - $ref: '#/components/parameters/ApplicationIntent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan_id]
+              additionalProperties: false
+              properties:
+                plan_id: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/Application'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+  /v1/applications/{applicationId}:
+    parameters:
+      - $ref: '#/components/parameters/ApplicationId'
+    get:
+      operationId: getSubscriptionApplication
+      responses:
+        '200': {$ref: '#/components/responses/Application'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+  /v1/applications/{applicationId}/withdraw:
+    parameters:
+      - $ref: '#/components/parameters/ApplicationId'
+    post:
+      operationId: withdrawSubscriptionApplication
+      description: Withdraws the caller's pending application. A concurrent committed approval retains its grant.
+      responses:
+        '200': {$ref: '#/components/responses/Application'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
     identityAccessToken: {type: http, scheme: bearer, bearerFormat: JWT}
@@ -136,7 +197,35 @@ components:
       in: header
       required: true
       schema: {type: string, minLength: 16, maxLength: 128}
+    ApplicationIntent:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, format: uuid}
+    ApplicationId:
+      name: applicationId
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[A-Za-z0-9_-]{32}$'}
   responses:
+    Application:
+      description: Application and its committed grant when approved
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [application]
+            properties:
+              application: {$ref: '#/components/schemas/Application'}
+    Applications:
+      description: Applications visible to the authenticated customer
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [applications]
+            properties:
+              applications: {type: array, items: {$ref: '#/components/schemas/Application'}}
     Problem:
       description: Stable RFC 9457 problem with correlation header
       headers:
@@ -153,6 +242,21 @@ components:
               status: {type: integer}
               error_code: {type: string}
   schemas:
+    Application:
+      type: object
+      required: [id, product_id, plan_id, status, created_at, updated_at, duration_days]
+      properties:
+        id: {type: string}
+        product_id: {type: string}
+        plan_id: {type: string}
+        plan_label: {type: string}
+        status: {type: string, enum: [pending, approved, declined, withdrawn]}
+        created_at: {type: integer, description: Unix seconds}
+        updated_at: {type: integer, description: Unix seconds}
+        duration_days: {type: integer}
+        reason: {type: [string, 'null']}
+        grant:
+          anyOf: [{$ref: '#/components/schemas/Subscription'}, {type: 'null'}]
     LocalizedText:
       type: object
       required: [zh-CN, en, ja]

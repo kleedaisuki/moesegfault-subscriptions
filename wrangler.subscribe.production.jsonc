@@ -20,6 +20,7 @@
   },
   "vars": {
     "ENVIRONMENT": "production",
+    "APPLICATIONS_ENABLED": "true",
     "ISSUER": "https://identity.moesegfault.dev",
     "CLIENT_ID": "subscribe",
     "CLIENT_KEY_ID": "subscribe-production-20261005",

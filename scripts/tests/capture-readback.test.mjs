@@ -58,7 +58,11 @@ test('staging pipeline verifies independent capture settings after deploy and be
   const release=readFileSync(new URL('../deployment-release.mjs',import.meta.url),'utf8');
   assert.ok(release.indexOf("await import('./deployment-capture-readback.mjs')")>release.indexOf("wrangler('deploy'"));
   assert.ok(release.indexOf("await import('./deployment-capture-readback.mjs')")<release.indexOf("await import('./deployment-smoke.mjs')"));
-  assert.ok(release.includes('token: process.env.CLOUDFLARE_API_TOKEN, target}'));
+  assert.match(release,/token: process\.env\.CLOUDFLARE_API_TOKEN, target/);
+  const {fetcher,requests}=provider();
+  const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher});
+  assert.deepEqual(rows.map(row=>row.service),['billing','subscribe']);
+  assert.equal(requests.length,10);
 });
 
 test('read-only diagnosis preserves missing flags for all three sources without rebuilding or deploying',async()=>{
@@ -95,7 +99,7 @@ test('documented Issues section absence is off only with explicit root Logs and 
 test('production capture readback selects only production names and rejects unknown realms',async()=>{
   const {fetcher,requests}=provider(()=>{},'production');
   const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'production'});
-  assert.equal(rows.length,2);
+  assert.deepEqual(rows.map(row=>row.service),['billing','subscribe']);
   assert.ok(requests.every(row=>!row.url.includes('-staging')));
   await assert.rejects(()=>verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'unknown'}),/realm unverified/);
 });

@@ -46,7 +46,7 @@ fn capability(key: &str, id: &str, plan: &str) -> String {
 }
 
 /// Accept only canonical UUIDv4 intents; arbitrary attacker-selected structured keys are rejected.
-fn valid_intent(id: &str) -> bool {
+pub(crate) fn valid_intent(id: &str) -> bool {
     let bytes = id.as_bytes();
     bytes.len() == 36
         && bytes[14] == b'4'
@@ -172,8 +172,8 @@ pub async fn issue(req: &mut Request, env: &Env) -> Result<Response> {
     response(receipt(&db, &id).await?)
 }
 
-/// Reject missing or header-bearing administrator addresses before minting an activation.
-fn destination(env: &Env) -> Result<String> {
+/// Configured administrator mailbox shared by code issuance and application notifications.
+pub(crate) fn destination(env: &Env) -> Result<String> {
     let recipient = env.secret("ADMIN_EMAIL")?.to_string();
     if recipient.len() > 254
         || recipient

@@ -39,7 +39,7 @@ function noncontradictory(value){
   if(obs && (obs.enabled===true || obs.logs?.enabled===true || obs.traces?.enabled===true || obs.issues?.enabled===true))throw new Error('Staging capture legacy metadata contradicts current policy.');
 }
 
-/** Verify both fixed staging workers and return only sanitized flags plus immutable version IDs. */
+/** Verify environment-fixed Workers and return only sanitized flags plus immutable version IDs. */
 export async function verifyCaptureSettings({account,token,fetcher=fetch,target='staging'}){
   if(!/^[0-9a-f]{32}$/.test(account??'') || typeof token!=='string' || !token)throw new Error('Staging capture readback credentials unavailable.');
   if(!['staging','production'].includes(target))throw new Error('Capture realm unverified.');

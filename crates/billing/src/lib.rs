@@ -4,6 +4,8 @@
 mod admin;
 mod amail;
 mod amail_usage;
+mod application_mail;
+mod applications;
 pub mod auth;
 pub mod domain;
 mod repository;
@@ -16,16 +18,39 @@ use worker::*;
 /// Cloudflare fetch boundary; errors never expose credentials, SQL, or personal data.
 #[cfg(feature = "worker-entry")]
 #[event(fetch)]
-pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
-    serve(request, env).await
+pub async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
+    serve_with_context(request, env, Some(&context)).await
+}
+
+#[cfg(feature = "worker-entry")]
+#[event(scheduled)]
+pub async fn scheduled(_: ScheduledEvent, env: Env, _: ScheduleContext) {
+    application_mail::drain(&env).await;
 }
 
 /// Dispatches API operations and applies non-cacheable, nosniff response policy.
 pub async fn serve(request: Request, env: Env) -> Result<Response> {
+    serve_with_context(request, env, None).await
+}
+
+async fn serve_with_context(request: Request, env: Env, ctx: Option<&Context>) -> Result<Response> {
+    if env
+        .var("__SUBSCRIPTION_DECISIONS_CALLBACK")
+        .is_ok_and(|value| value.to_string() == "1")
+    {
+        if request.method() != Method::Post
+            || request.url()?.path() != "/v1/subscription-application-decisions"
+        {
+            return problem(404, "not_found", "Not found");
+        }
+        return applications::decision_callback(&request, &env)
+            .await
+            .or_else(|_| problem(500, "internal_error", "Billing is temporarily unavailable"));
+    }
     let mut request = request.clone_mut()?;
     request.headers_mut()?.delete("x-billing-authenticated")?;
     let started_at_ms = worker::Date::now().as_millis();
-    let response = route(&mut request, &env).await.unwrap_or_else(|_| {
+    let response = route(&mut request, &env, ctx).await.unwrap_or_else(|_| {
         problem(500, "internal_error", "Billing is temporarily unavailable").unwrap()
     });
     let mut response = response;
@@ -42,7 +67,7 @@ pub async fn serve(request: Request, env: Env) -> Result<Response> {
 }
 
 /// Resolves public, administrator, and user surfaces without mixing their credentials.
-async fn route(request: &mut Request, env: &Env) -> Result<Response> {
+async fn route(request: &mut Request, env: &Env, ctx: Option<&Context>) -> Result<Response> {
     let path = request.url()?.path().to_owned();
     let method = request.method();
     if path.starts_with("/v1/service/amail/") {
@@ -56,6 +81,9 @@ async fn route(request: &mut Request, env: &Env) -> Result<Response> {
     }
     if method == Method::Post && path == "/v1/admin/activation-codes" {
         return admin::issue(request, env).await;
+    }
+    if applications::matches(&path) {
+        return applications::route(request, env, ctx, &path).await;
     }
     if !path.starts_with("/v1/authorizations/")
         && !matches!(

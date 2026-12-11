@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 const schema = readFileSync(new URL('../../migrations/subscribe/0001_sessions.sql', import.meta.url), 'utf8');
+const historicalReviewSchema = readFileSync(new URL('../../migrations/subscribe/0003_ops_assurance.sql', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../../crates/subscribe/src/store.rs', import.meta.url), 'utf8');
 const consumeSql = source.match(/prepare\("(DELETE FROM subscribe_login[^"\n]+)"\)/)?.[1];
 const sessionSql = source.match(/prepare\("(SELECT session_hash[^"\n]+)"\)/)?.[1];
@@ -48,5 +49,20 @@ test('actual session lookup enforces expiry and hash ownership on every read', (
     assert.equal(query.get('sessionhash', 200), undefined);
     assert.equal(query.get('sessionhash', 199).subject, 'pairwise-sub');
     assert.equal(query.get('sessionhash', 199).name, 'Verified display name');
+  } finally { db.close(); }
+});
+
+test('historical review migration leaves the customer session lookup unchanged', () => {
+  const db = database();
+  try {
+    db.prepare('INSERT INTO subscribe_sessions(session_hash,subject,access_token,csrf,expires_at) VALUES (?,?,?,?,?)')
+      .run('sessionhash', 'pairwise-sub', 'server-token', 'csrf', 200);
+    const original = { ...db.prepare(sessionSql).get('sessionhash', 199) };
+    db.exec(historicalReviewSchema);
+    db.prepare('UPDATE subscribe_sessions SET ops_id_token = ? WHERE session_hash = ?')
+      .run('retired-assurance', 'sessionhash');
+    const lookup = db.prepare(sessionSql);
+    assert.deepEqual({ ...lookup.get('sessionhash', 199) }, original);
+    assert.equal(lookup.get('sessionhash', 200), undefined);
   } finally { db.close(); }
 });

@@ -49,6 +49,31 @@ export interface Billing {
   subscriptions: Subscription[];
 }
 
+export type ApplicationStatus = 'pending' | 'approved' | 'declined' | 'withdrawn';
+
+export interface Application {
+  id: string;
+  product_id: string;
+  plan_id: string;
+  plan_label?: string;
+  status: ApplicationStatus;
+  created_at: number;
+  updated_at: number;
+  duration_days: number;
+  grant?: Subscription;
+  reason?: string;
+}
+
+export function periodMillis(value: string | number): number {
+  const numeric = typeof value === 'number' ? value : /^\d+$/.test(value) ? Number(value) : undefined;
+  return numeric === undefined ? Date.parse(value as string) : numeric < 1e12 ? numeric * 1000 : numeric;
+}
+
+export function periodDate(value: string | number, locale: keyof LocalizedText): string {
+  const date = new Date(periodMillis(value));
+  return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(date);
+}
+
 /** Machine-readable problem details stay available without exposing raw server text. */
 export class ApiError extends Error {
   constructor(public status: number, public code: string, public correlationId?: string) {
@@ -97,9 +122,21 @@ function integrationParams(input: URLSearchParams): URLSearchParams {
 }
 
 /** Retain handoff context only in local navigation; the BFF still validates it. */
-export function portalPath(path: '/' | '/products', search: string): string {
+export function portalPath(path: '/' | '/products' | '/account', search: string): string {
   const output = integrationParams(new URLSearchParams(search));
   return `${path}${output.size ? `?${output}` : ''}`;
+}
+
+export function planPath(search: string, plan: string): string {
+  const output = integrationParams(new URLSearchParams(search));
+  output.set('plan', plan);
+  return `/?${output}#apply`;
+}
+
+export function activationPath(search: string): string {
+  const output = integrationParams(new URLSearchParams(search));
+  output.set('view', 'activate');
+  return `/account?${output}#activate`;
 }
 
 /** Forward integration hints to the BFF; only it validates the continuation. */
@@ -109,14 +146,16 @@ export function loginPath(search: string, pathname = "/"): string {
   if (/^\/amail\/authorize\/[A-Za-z0-9_-]{24,128}$/.test(pathname)) {
     output.set('path', pathname);
   }
+  if (pathname === '/account') {
+    output.set('path', '/account');
+    if (input.get('view') === 'activate' && input.get('embedded') !== '1') output.set('view', 'activate');
+  }
   if (input.get('embedded') === '1' && !pathname.startsWith('/amail/authorize/')) {
     output.set('path', '/account');
     output.set('embedded', '1');
-    for (const key of ['locale', 'theme']) {
-      const value = input.get(key);
-      if (value) output.set(key, value);
-    }
   }
+  if (['zh-CN', 'en', 'ja'].includes(input.get('locale') ?? '')) output.set('locale', input.get('locale')!);
+  if (['light', 'dark'].includes(input.get('theme') ?? '')) output.set('theme', input.get('theme')!);
   return `/auth/login${output.size ? `?${output}` : ''}`;
 }
 

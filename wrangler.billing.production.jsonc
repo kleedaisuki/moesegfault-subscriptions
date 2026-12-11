@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "moesegfault-billing",
-  "main": "./crates/billing/build/worker/shim.mjs",
+  "main": "./crates/billing/entry.mjs",
   "compatibility_date": "2026-09-15",
   "workers_dev": false,
   "preview_urls": false,
@@ -14,6 +14,9 @@
   ],
   "vars": {
     "ENVIRONMENT": "production",
+    "SUBSCRIBE_CLIENT_ID": "subscribe",
+    "APPLICATION_SUBMISSIONS_ENABLED": "true",
+    "REQUESTABLE_PLAN_IDS": "[\"platform-monthly\",\"amail-lite\",\"amail-plus\",\"agents-go\",\"agents-plus\",\"agents-pro\"]",
     "IDENTITY_ISSUER": "https://identity.moesegfault.dev",
     "BILLING_AUDIENCES": "[\"subscribe\",\"agents-dashboard\",\"magents\"]",
     "PLAN_REGISTRY_JSON": "[{\"id\":\"platform-monthly\",\"product_id\":\"moesegfault-platform\",\"name\":{\"zh-CN\":\"平台月度订阅\",\"en\":\"Platform monthly\",\"ja\":\"プラットフォーム月額\"},\"description\":{\"zh-CN\":\"使用激活码开启 30 天平台订阅。\",\"en\":\"Activate 30 days of platform access with a code.\",\"ja\":\"コードで 30 日間のプラットフォーム利用を有効にします。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"platform.access\"]},{\"id\":\"amail-free\",\"product_id\":\"amail\",\"name\":{\"en\":\"amail Free\",\"ja\":\"amail Free\",\"zh-CN\":\"amail Free\"},\"description\":{\"en\":\"Community plan USD $0/month. Overage: $0.001/recipient, $0.15/GB-month, $0.50/address-month. Inbound and semantic search unmetered; authorized usage pending settlement.\",\"ja\":\"コミュニティ USD $0/月。超過: $0.001/受信者、$0.15/GB月、$0.50/アドレス月。受信・意味検索は無料。承認済み利用は未決済。\",\"zh-CN\":\"社区价 $0 USD/月。超额发信 $0.001/收件人、存储 $0.15/GB·月、地址 $0.50/个·月。收信与语义搜索不计费；授权用量待结算。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"amail.plan.free\",\"amail.outbound.monthly.100\",\"amail.storage.bytes.200000000\",\"amail.addresses.1\"]},{\"id\":\"amail-lite\",\"product_id\":\"amail\",\"name\":{\"en\":\"amail Lite\",\"ja\":\"amail Lite\",\"zh-CN\":\"amail Lite\"},\"description\":{\"en\":\"Community plan USD $1.50/month. Overage: $0.001/recipient, $0.15/GB-month, $0.50/address-month. Inbound and semantic search unmetered; authorized usage pending settlement.\",\"ja\":\"コミュニティ USD $1.50/月。超過: $0.001/受信者、$0.15/GB月、$0.50/アドレス月。受信・意味検索は無料。承認済み利用は未決済。\",\"zh-CN\":\"社区价 $1.50 USD/月。超额发信 $0.001/收件人、存储 $0.15/GB·月、地址 $0.50/个·月。收信与语义搜索不计费；授权用量待结算。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"amail.plan.lite\",\"amail.outbound.monthly.1000\",\"amail.storage.bytes.2000000000\",\"amail.addresses.3\"]},{\"id\":\"amail-plus\",\"product_id\":\"amail\",\"name\":{\"en\":\"amail Plus\",\"ja\":\"amail Plus\",\"zh-CN\":\"amail Plus\"},\"description\":{\"en\":\"Community plan USD $4.50/month. Overage: $0.001/recipient, $0.15/GB-month, $0.50/address-month. Inbound and semantic search unmetered; authorized usage pending settlement.\",\"ja\":\"コミュニティ USD $4.50/月。超過: $0.001/受信者、$0.15/GB月、$0.50/アドレス月。受信・意味検索は無料。承認済み利用は未決済。\",\"zh-CN\":\"社区价 $4.50 USD/月。超额发信 $0.001/收件人、存储 $0.15/GB·月、地址 $0.50/个·月。收信与语义搜索不计费；授权用量待结算。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"amail.plan.plus\",\"amail.outbound.monthly.5000\",\"amail.storage.bytes.10000000000\",\"amail.addresses.5\"]},{\"id\":\"agents-go\",\"product_id\":\"agents\",\"name\":{\"en\":\"Agents Go\",\"zh-CN\":\"Agents Go\",\"ja\":\"Agents Go\"},\"description\":{\"en\":\"30-day administrator activation. No automatic charge or renewal. USD $10 policy includes $8 API credit; not a payment receipt. Resources metered separately.\",\"zh-CN\":\"管理员激活30天，不自动扣款或续费。策略$10含$8 API额度；非支付收据，资源另计。\",\"ja\":\"管理者が30日有効化。自動請求・更新なし。方針$10、APIクレジット$8込み。支払領収書ではなく、リソース別計量。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"agents.access\",\"agents.tier.go\"]},{\"id\":\"agents-plus\",\"product_id\":\"agents\",\"name\":{\"en\":\"Agents Plus\",\"zh-CN\":\"Agents Plus\",\"ja\":\"Agents Plus\"},\"description\":{\"en\":\"30-day administrator activation. No automatic charge or renewal. USD $20 policy includes $18 API credit; not a payment receipt. Resources metered separately.\",\"zh-CN\":\"管理员激活30天，不自动扣款或续费。策略$20含$18 API额度；非支付收据，资源另计。\",\"ja\":\"管理者が30日有効化。自動請求・更新なし。方針$20、APIクレジット$18込み。支払領収書ではなく、リソース別計量。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"agents.access\",\"agents.tier.plus\"]},{\"id\":\"agents-pro\",\"product_id\":\"agents\",\"name\":{\"en\":\"Agents Pro\",\"zh-CN\":\"Agents Pro\",\"ja\":\"Agents Pro\"},\"description\":{\"en\":\"30-day administrator activation. No automatic charge or renewal. USD $200 policy includes $180 API credit; not a payment receipt. Resources metered separately.\",\"zh-CN\":\"管理员激活30天，不自动扣款或续费。策略$200含$180 API额度；非支付收据，资源另计。\",\"ja\":\"管理者が30日有効化。自動請求・更新なし。方針$200、APIクレジット$180込み。支払領収書ではなく、リソース別計量。\"},\"duration_days\":30,\"active\":true,\"entitlements\":[\"agents.access\",\"agents.tier.pro\"]}]",
@@ -37,6 +40,21 @@
       ]
     }
   ],
+  "services": [
+    {
+      "binding": "NOTIFICATIONS",
+      "service": "moesegfault-notifications",
+      "entrypoint": "NotificationsApi"
+    },
+    {
+      "binding": "DECISIONS",
+      "service": "moesegfault-decisions",
+      "entrypoint": "DecisionsApi"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
   "observability": {
     "enabled": false,
     "redact_query_string": true,

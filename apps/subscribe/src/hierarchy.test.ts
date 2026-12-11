@@ -84,7 +84,7 @@ describe('account and product hierarchy', () => {
 
   it('routes empty embedded subscription CTA out of the frame', () => {
     const html = renderToStaticMarkup(createElement(SubscriptionList, { subscriptions: [], plans, locale: 'en', embedded: true }));
-    expect(html).toContain('href="/" target="_top"');
+    expect(html).toContain('href="/account?view=activate" target="_top"');
     expect(html).not.toContain('#activate');
   });
 

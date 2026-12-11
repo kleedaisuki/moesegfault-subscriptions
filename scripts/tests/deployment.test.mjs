@@ -36,6 +36,21 @@ test('static assets never swallow BFF APIs or OAuth callbacks', async () => {
   assert.equal(settings.vars.ACCOUNT_ORIGIN, 'https://account-staging.moesegfault.dev');
 });
 
+test('staging applications use named Decisions and preserve the existing Subscribe and mail bindings', async () => {
+  const billing = await config('billing');
+  const subscribe = await config('subscribe');
+  assert.equal(subscribe.vars.APPLICATIONS_ENABLED, 'true');
+  assert.equal(billing.vars.SUBSCRIBE_CLIENT_ID, subscribe.vars.CLIENT_ID);
+  assert.equal(billing.main, './crates/billing/entry.mjs');
+  assert.deepEqual(billing.services, [
+    { binding: 'NOTIFICATIONS', service: 'moesegfault-notifications-staging', entrypoint: 'NotificationsApi' },
+    { binding: 'DECISIONS', service: 'moesegfault-decisions-staging', entrypoint: 'DecisionsApi' },
+  ]);
+  assert.equal(billing.vars.OPS_CLIENT_ID, undefined);
+  assert.equal(billing.vars.OPS_APP_ORIGIN, undefined);
+  await assert.rejects(config('subscribe.ops'), { code: 'ENOENT' });
+});
+
 test('billing accepts only registered staging audience and valid deployment-owned plan', async () => {
   const settings = await config('billing');
   assert.equal(settings.d1_databases[0].binding, 'BILLING_DB');

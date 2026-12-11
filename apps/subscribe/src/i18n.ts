@@ -93,6 +93,47 @@ const ja: Messages = {
 /** Every locale implements the same keys; catalog text is localized separately. */
 export const messages: Record<Locale, Messages> = { en, 'zh-CN': zh, ja };
 
+const applicationEn = {
+  title: 'Apply for a subscription', intro: 'Choose a plan and submit an application. Your subscription starts when it is approved.',
+  apply: 'Apply', signInToApply: 'Sign in to apply', selectedPlan: 'Review your application', submit: 'Submit application', submitting: 'Submitting…',
+  renewal: 'Request renewal', renewalHint: 'An approval extends your current subscription.', differentPlan: 'You can apply for this plan when your current subscription ends.',
+  history: 'My applications', empty: 'You have no applications yet.', current: 'Application status', queued: 'Your application is in the review queue.',
+  pending: 'Awaiting review', approved: 'Approved', declined: 'Declined', withdrawn: 'Withdrawn', withdraw: 'Withdraw application', withdrawing: 'Withdrawing…',
+  submitted: 'Application submitted.', updated: 'Application updated.', pendingConflict: 'A request for this product is already awaiting review. Open My applications to manage it.',
+  planUnavailable: 'This plan is currently unavailable for applications. Refresh to see available plans.', activeConflict: 'Your current plan is still active. You can apply for a different plan after it ends.',
+  resolved: 'This application has already been processed. Refresh to see its current status.', idempotencyConflict: 'This submission has changed. Check My applications before trying again.',
+  account: 'Account', statusLink: 'View application history', codeLink: 'I have an activation code', mySubscriptions: 'My subscriptions', openAmail: 'Open amail',
+  access: 'Plans and access', historyLoading: 'Loading applications…', submittedOn: 'Submitted',
+};
+
+export const applicationMessages: Record<Locale, typeof applicationEn> = {
+  en: applicationEn,
+  'zh-CN': {
+    title: '申请订阅', intro: '选择套餐并提交申请。审核通过后，订阅权益直接到账。',
+    apply: '申请', signInToApply: '登录并申请', selectedPlan: '确认申请', submit: '提交申请', submitting: '正在提交…',
+    renewal: '申请续期', renewalHint: '审批通过后，将延长当前订阅有效期。', differentPlan: '当前订阅到期后可以申请此套餐。',
+    history: '我的申请', empty: '还没有申请记录。', current: '申请状态', queued: '申请已进入审核队列。',
+    pending: '待审核', approved: '已通过', declined: '未通过', withdrawn: '已撤回', withdraw: '撤回申请', withdrawing: '正在撤回…',
+    submitted: '申请已提交。', updated: '申请状态已更新。', pendingConflict: '此产品已有一份申请待审核，可以前往「我的申请」管理。',
+    planUnavailable: '此套餐当前暂停申请，请刷新查看可申请的套餐。', activeConflict: '当前套餐仍然有效，到期后可以申请不同的套餐。',
+    resolved: '该申请已有处理结果，请刷新查看最新状态。', idempotencyConflict: '提交内容已变化，请先在「我的申请」核对记录。',
+    account: '申请账号', statusLink: '查看申请记录', codeLink: '已有激活码', mySubscriptions: '我的订阅', openAmail: '打开 amail',
+    access: '套餐与权益', historyLoading: '正在加载申请记录…', submittedOn: '提交日期',
+  },
+  ja: {
+    title: 'サブスクリプションを申請', intro: 'プランを選んで申請してください。承認されるとサブスクリプションが有効になります。',
+    apply: '申請する', signInToApply: 'ログインして申請', selectedPlan: '申請内容の確認', submit: '申請を送信', submitting: '送信中…',
+    renewal: '更新を申請', renewalHint: '承認されると現在のサブスクリプションの期限が延長されます。', differentPlan: '現在のサブスクリプション終了後に、このプランを申請できます。',
+    history: '申請履歴', empty: '申請履歴はまだありません。', current: '申請状況', queued: '申請は審査待ちです。',
+    pending: '審査待ち', approved: '承認済み', declined: '却下', withdrawn: '取り下げ済み', withdraw: '申請を取り下げる', withdrawing: '取り下げ中…',
+    submitted: '申請を送信しました。', updated: '申請状況が更新されました。', pendingConflict: 'この製品の申請は既に審査待ちです。申請履歴で管理できます。',
+    planUnavailable: 'このプランは現在申請できません。ページを更新して申請可能なプランをご確認ください。', activeConflict: '現在のプランは有効期間中です。期限切れ後に別のプランを申請できます。',
+    resolved: 'この申請は処理済みです。ページを更新して最新の状況をご確認ください。', idempotencyConflict: '送信内容が変更されました。再試行の前に申請履歴をご確認ください。',
+    account: '申請アカウント', statusLink: '申請履歴を見る', codeLink: 'コードをお持ちの方', mySubscriptions: 'サブスクリプション', openAmail: 'amail を開く',
+    access: 'プランと利用権限', historyLoading: '申請履歴を読み込み中…', submittedOn: '申請日',
+  },
+};
+
 /** Query locale wins for embedded account views; preference is browser-local only. */
 export function resolveLocale(value?: string | null): Locale {
   if (value?.toLowerCase().startsWith('zh')) return 'zh-CN';
