@@ -45,6 +45,10 @@ implementation. It preserves current application history, both legacy activation
 entry points, and already-issued Decisions links. Keep the private bindings
 available while existing requests settle.
 
+The [hosted Decisions acceptance](staging-application-journey.md#hosted-decisions-acceptance--2026-12-11-utc)
+follows the exact received link through confirmation, the private callback, and
+the single committed Billing grant.
+
 ## Historical Ops release — 2026-12-11 Asia/Singapore
 
 

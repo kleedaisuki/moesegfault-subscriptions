@@ -68,6 +68,30 @@ capability URL, in the owner-only directory and out of logs, artifacts and
 screenshots. An operator can report timestamps and approved/granted state from
 the result file without publishing capability data.
 
+## Hosted Decisions acceptance — 2026-12-11 UTC
+
+[Staging release 48802220014](https://github.com/kleedaisuki/moesegfault-subscriptions/actions/runs/48802220014)
+served immutable application artifact `c75a40f9b32c4517bca385a9fa54ed53f5d005aa`.
+The existing synthetic applicant signed in with its hosted Identity passkey and
+submitted `platform-monthly` at 14:28:56 UTC. The controlled administrator inbox
+received the exact message at 14:29:04.893 UTC. Its stored original MIME, sender,
+recipient, and application reference matched.
+
+Chromium clicked **查看并回复** in the actual received HTML, with a fresh browser
+context and no reviewer Identity session. Decisions displayed the exact request
+ID; opening the form and selecting approval left the application pending.
+After confirmation, Billing showed the same request approved with one active,
+matching subscription. A second click on the original email button in another
+fresh context opened the submitted state; the grant ID and validity period
+stayed the same. The existing `/#activate` form was still visible.
+
+Read-only checks confirmed Billing accepted one Decisions handoff, Decisions
+completed email delivery and the private callback on their first attempts,
+Notifications recorded provider acceptance on its first attempt, and Billing
+held one matching redemption receipt. The synthetic applicant was suspended
+again with an audit event. Evidence retains the immutable release and outcomes;
+actual MIME, passkeys, capability links, and application identifiers stay private.
+
 ## Historical Ops acceptance — 2026-12-11
 
 

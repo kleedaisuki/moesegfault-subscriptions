@@ -59,7 +59,7 @@ retryable; a competing withdrawal leaves the application withdrawn.
 A post-commit attempt plus a scheduled drain covers lost acknowledgements
 and short outages. Before sending, Billing durably freezes the invitation payload
 and recipient under the per-environment `APPLICATION_MAIL_OUTBOX_KEY`. It reuses
-`subscribe:application:{id}:review` across retries, including a recipient change.
+`subscribe:application:{id}:decision` across retries, including a recipient change.
 A successful Decisions handoff stores only the decision ID and deadline and
 clears the encrypted payload. Handoff, actual inbox delivery, response, and
 committed Billing receipt are separately observable. Correlate by application ID,
