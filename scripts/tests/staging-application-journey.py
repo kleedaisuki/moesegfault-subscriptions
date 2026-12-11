@@ -332,6 +332,40 @@ def valid_review_url(value: str, request_id: str) -> bool:
             and link.path == f"/applications/{request_id}" and not link.query and not link.fragment)
 
 
+def verify_review_email(browser: Browser, private: Path, html: Path) -> None:
+    receipt = json.loads((private / "application.result.json").read_text(encoding="utf-8"))
+    request_id = receipt["application_id"]
+    require(ID_PATTERN.fullmatch(request_id) and receipt["application_approved"], "Expected the original approved application receipt.")
+    credentials = private / "reviewer.passkey.json"
+    reviewer, cdp, authenticator = browser_page(browser, credentials)
+    reviewer.set_content(html.read_text(encoding="utf-8"), wait_until="domcontentloaded")
+    button = reviewer.get_by_role("link", name="审核申请", exact=True)
+    href = button.get_attribute("href")
+    require(href is not None and valid_review_url(href, request_id), "The received button does not identify this staging application.")
+    with reviewer.expect_navigation(url=href, wait_until="domcontentloaded") as opened:
+        button.click()
+    require(opened.value is not None and opened.value.status == 200, "The received button did not open the live review page.")
+
+    expected_api_path = f"{OPS_PATH}/{request_id}"
+    with reviewer.expect_response(lambda r: matches_response(r, OPS, expected_api_path, "GET"), timeout=30_000) as loaded:
+        reviewer.get_by_role("link", name=re.compile("sign in", re.I)).first.click()
+        reviewer.wait_for_url(re.compile(re.escape(LOGIN) + r"/.*"))
+        authenticate(reviewer, (cdp, authenticator, credentials))
+        reviewer.wait_for_url(href, timeout=30_000)
+    check_status(loaded.value, (200,), "Open the received review link as the staged reviewer")
+    application = loaded.value.json()["application"]
+    grant = application.get("grant")
+    require(application["id"] == request_id and application["status"] == "approved"
+            and application["plan_id"] == "agents-go" and bool(grant)
+            and grant["plan_id"] == "agents-go", "The email opened a different application or grant.")
+    reviewer.locator("main").get_by_text(re.compile(r"^(Approved|已批准)$")).first.wait_for()
+    write_private(private / "application.email-click.json", {
+        "checked_at": now(), "application_id": request_id, "received_button_clicked": True,
+        "application_status": application["status"], "plan_id": application["plan_id"],
+    })
+    print("The original received email button opened the matching staging application and showed Approved after passkey login.", flush=True)
+
+
 def submit_application(page: Page, private: Path, plan: str, resume: bool) -> str:
     require(PLAN_PATTERN.fullmatch(plan), "Invalid plan id.")
     marker = private / "application.submitted.json"
@@ -462,6 +496,8 @@ def main() -> int:
                      help="Open deterministic review URL without claiming inbox observation; check provider separately.")
     agents = subparsers.add_parser("verify-agents", help="Read the real downstream account and test the registered Agents return.")
     agents.add_argument("--tier", choices=("go", "plus", "pro"), default="go")
+    email = subparsers.add_parser("verify-review-email", help="Click the original received HTML action and read the matching approved application.")
+    email.add_argument("html", type=Path, help="HTML MIME part retained from the exact received administrator email.")
     args = parser.parse_args()
     os.umask(0o077)
     private = private_directory(args.private_dir)
@@ -476,6 +512,8 @@ def main() -> int:
                 roster_subject(browser, private)
             elif args.command == "verify-agents":
                 verify_agents(browser, private, args.tier)
+            elif args.command == "verify-review-email":
+                verify_review_email(browser, private, args.html)
             else:
                 run_journey(browser, private, args.plan, args.wait, args.verified_provider_only, args.resume)
         finally:

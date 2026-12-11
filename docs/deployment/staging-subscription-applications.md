@@ -65,9 +65,14 @@ One owned, administratively provisioned staging applicant and a separate tempora
 reviewer signed in to the real Identity over passkeys. The new Agents Go application
 first appeared as pending with no active grant. Billing handed off its notification
 on attempt 1; the staging Notifications data independently recorded native provider
-acceptance (`sent`) on attempt 1. Independent inbox placement remains unverified;
-the reviewer opened the exact expected authenticated deep link, rather than a link
-read from a mailbox. Opening as a guest left the application pending.
+acceptance (`sent`) on attempt 1. A subsequent read-only Cloudflare Email Sending
+lookup for that exact provider message ID recorded `delivered` at 20:36:45
+Singapore time. The corresponding inbound routing event reported `dropped` with
+action `worker`, while a read-only count against amail's mailbox index confirmed
+one persisted receipt for the exact application ID and configured address at
+20:36:45.672. For this message, the routing status did not describe the mailbox
+write. The reviewer used the exact expected authenticated deep link; guest
+navigation left the application pending.
 
 The reviewer approved in the live Ops UI. A repeated approval returned the same
 receipt. The applicant read one active 30-day Agents Go grant from the real Billing
@@ -80,3 +85,8 @@ staging account registration or inbox verification. The two test principals were
 suspended and the temporary reviewer was removed from the staging roster. Evidence
 excludes test credentials and principal identifiers. See the
 [browser driver](staging-application-journey.md) for the two-person acceptance path.
+
+A read-only follow-up at 21:58 Singapore time clicked the review button from the
+actual received HTML part. Passkey sign-in returned to the original request, and
+both the live UI and API showed the same already-approved Agents Go application.
+See the [email-button acceptance](staging-application-journey.md#hosted-acceptance-2026-12-11).

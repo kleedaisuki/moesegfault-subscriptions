@@ -118,3 +118,24 @@ registered product route; Agents again read `go` on the same account. This is
 hosted application, provider acceptance, review, grant, and downstream entitlement
 evidence; it does not certify administrator inbox placement or a click from a
 received email.
+
+A follow-up Cloudflare Email Sending `emailSendingAdaptive` query used the exact
+provider message ID and submission-time window. Its `delivered` event at 20:36:45
+Singapore time confirms acceptance by the configured recipient's mail server.
+The paired inbound `emailRoutingAdaptive` event showed `dropped`, action `worker`,
+and an empty error detail. An exact recipient/application-ID read-only index count
+in the deployed amail D1 returned one persisted message at 20:36:45.672 Singapore
+time. Thus this instance of the provider routing label did not mean the message was
+discarded from amail. Only receipt metadata was read; the browser acceptance still
+used the deterministic review URL rather than opening the mailbox message.
+
+At 21:58:05 Singapore time a separate read-only follow-up retrieved the exact
+received RFC 5322 object from amail, checked its sender, recipient and application
+reference, and rendered its original HTML MIME part. Chromium clicked the actual
+「审核申请」 anchor, followed the browser navigation, signed in with the scoped
+staging reviewer passkey, and returned to the same link. The live review API
+returned the original application ID, `agents-go`, `approved`, and its committed
+grant; the review UI rendered Approved. The follow-up made no new business
+decision and its temporary reviewer role was removed and the fixture suspended
+again. Reproduce this with `verify-review-email <received-html-part>` in the
+browser driver, after preparing the same reader and approved-application receipt.
