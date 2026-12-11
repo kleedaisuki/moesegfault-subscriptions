@@ -1,27 +1,25 @@
-//! Account-bound requests and operator review; the legacy grant trigger applies approvals.
+//! Account-bound applications and durable Decisions callbacks for the grant trigger.
 
 use crate::{admin, application_mail, auth, domain, problem, read_json, repository};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{
     Context, D1Database, D1PreparedStatement, Env, Error, Method, Request, Response, Result,
-    wasm_bindgen::JsValue,
+    console_log, wasm_bindgen::JsValue,
 };
 
 const CUSTOMER: &str = "/v1/applications";
-const OPS: &str = "/v1/ops/applications";
 const PLANS: &str = "/v1/applications/plans";
 
 const CREATE: &str = "INSERT INTO subscription_applications (id,account_id,product_id,plan_id,plan_label,duration_days,entitlements_json,terms_digest,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,unixepoch(),unixepoch() WHERE NOT EXISTS (SELECT 1 FROM subscription_application_intents WHERE account_id=?2 AND key_hash=?9) AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE account_id=?2 AND product_id=?3 AND current_period_end>unixepoch() AND plan_id<>?4) ON CONFLICT DO NOTHING";
 const BIND_INTENT: &str = "INSERT INTO subscription_application_intents(account_id,key_hash,application_id) SELECT account_id,?2,id FROM subscription_applications WHERE account_id=?1 AND plan_id=?3 AND status='pending' ON CONFLICT DO NOTHING";
-const CUSTOMER_PROJECTION: &str = "a.id,a.account_id,a.product_id,a.plan_id,a.plan_label,a.duration_days,a.terms_digest,a.status,a.created_at,a.updated_at,a.reason,r.result_json AS grant_json";
+const CUSTOMER_PROJECTION: &str = "a.id,a.product_id,a.plan_id,a.plan_label,a.duration_days,a.status,a.created_at,a.updated_at,a.reason,r.result_json AS grant_json";
 const CUSTOMER_TABLES: &str = "subscription_applications a LEFT JOIN activation_redemptions r ON r.code_hash='ops:v1:' || a.id";
-const OPS_PROJECTION: &str = "q.expected_version,q.current_plan_id,q.current_active,q.current_period_start,q.current_period_end,q.proposed_period_end,n.state AS notification_state,n.attempt_count AS notification_attempt_count,n.message_id AS notification_message_id,n.last_error_code AS notification_last_error_code";
-const OPS_TABLES: &str = "JOIN subscription_application_review q ON q.id=a.id LEFT JOIN application_notification_outbox n ON n.application_id=a.id";
-const APPROVE: &str = "UPDATE subscription_applications SET status='approved',updated_at=unixepoch(),decided_by_issuer=?2,decided_by_subject=?3 WHERE id=?1 AND status='pending' AND terms_digest=?4 AND EXISTS (SELECT 1 FROM subscription_application_review WHERE id=?1 AND expected_version=?5 AND (current_active=0 OR current_plan_id=?6))";
-const DECLINE: &str = "UPDATE subscription_applications SET status='declined',updated_at=unixepoch(),decided_by_issuer=?2,decided_by_subject=?3,reason=?4 WHERE id=?1 AND status='pending'";
 const WITHDRAW: &str = "UPDATE subscription_applications SET status='withdrawn',updated_at=unixepoch() WHERE id=?1 AND account_id=?2 AND status='pending'";
+const RECORD_DECISION: &str = "INSERT INTO application_decision_events(event_id,decision_id,application_id,choice,note,current_terms_digest,submitted_at,payload_hash) SELECT ?1,?2,o.application_id,?4,?5,(SELECT value FROM json_each(?6) WHERE key=a.plan_id),?7,?8 FROM application_notification_outbox o JOIN subscription_applications a ON a.id=o.application_id WHERE o.application_id=?3 AND o.decision_id=?2 AND ?7>=a.created_at AND ?7<o.decision_expires_at ON CONFLICT DO NOTHING";
+const DECISION_RECEIPT: &str = "SELECT event_id, decision_id, application_id, payload_hash, outcome FROM application_decision_events WHERE event_id=?1 OR decision_id=?2";
+const DECISION_TARGET: &str =
+    "SELECT decision_id FROM application_notification_outbox WHERE application_id=?1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,66 +27,78 @@ struct NewApplication {
     plan_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
-    expected_version: String,
+struct DecisionEvent {
+    event_id: String,
+    decision_id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    service: String,
+    submitted_at: i64,
+    response: DecisionResponse,
+    context: DecisionContext,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionResponse {
+    choice: DecisionChoice,
+    fields: DecisionFields,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DecisionChoice {
+    Approve,
+    Deny,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionFields {
+    note: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionContext {
+    request_id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decline {
-    reason: String,
+struct DecisionReceipt {
+    event_id: String,
+    decision_id: String,
+    application_id: String,
+    payload_hash: String,
+    outcome: String,
+}
+
+#[derive(Deserialize)]
+struct DecisionTarget {
+    decision_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Row {
     id: String,
-    account_id: String,
     product_id: String,
     plan_id: String,
     plan_label: String,
     duration_days: u32,
-    terms_digest: String,
     status: String,
     created_at: i64,
     updated_at: i64,
     reason: Option<String>,
     grant_json: Option<String>,
-    expected_version: Option<String>,
-    current_plan_id: Option<String>,
-    current_active: Option<i64>,
-    current_period_start: Option<i64>,
-    current_period_end: Option<i64>,
-    proposed_period_end: Option<i64>,
-    notification_state: Option<String>,
-    notification_attempt_count: Option<u32>,
-    notification_message_id: Option<String>,
-    notification_last_error_code: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Evidence {
-    nonce: String,
-    acr: String,
-    auth_time: i64,
-    exp: i64,
-}
-
-enum ReviewError {
-    Missing,
-    Invalid(auth::AuthError),
-    NotOperator,
-    AssuranceRequired,
 }
 
 pub(crate) fn matches(path: &str) -> bool {
-    [CUSTOMER, OPS].iter().any(|base| {
-        path == *base
-            || path
-                .strip_prefix(base)
-                .is_some_and(|tail| tail.starts_with('/'))
-    })
+    path == CUSTOMER
+        || path
+            .strip_prefix(CUSTOMER)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 pub(crate) async fn route(
@@ -106,23 +116,13 @@ pub(crate) async fn route(
             &json!({"plan_ids": requestable(env)?.iter().map(|plan| &plan.id).collect::<Vec<_>>()}),
         );
     }
-    if let Some(tail) = path.strip_prefix(OPS) {
-        let Some((id, action)) = parse_route(tail, true, &method) else {
-            return missing();
-        };
-        let actor = match operator(req, env).await {
-            Ok(actor) => actor,
-            Err(error) => return operator_problem(error),
-        };
-        return ops(req, env, actor, id, action).await;
-    }
     let Some((id, action)) = path
         .strip_prefix(CUSTOMER)
-        .and_then(|tail| parse_route(tail, false, &method))
+        .and_then(|tail| parse_route(tail, &method))
     else {
         return missing();
     };
-    let Some(policy) = access_policy(env, "SUBSCRIBE_CLIENT_ID")? else {
+    let Some(policy) = access_policy(env)? else {
         return missing();
     };
     let actor = match access(req, env, &policy).await {
@@ -140,38 +140,34 @@ pub(crate) async fn route(
     }
 }
 
-fn parse_route<'a>(
-    tail: &'a str,
-    operator: bool,
-    method: &Method,
-) -> Option<(Option<&'a str>, Option<&'a str>)> {
+fn parse_route<'a>(tail: &'a str, method: &Method) -> Option<(Option<&'a str>, Option<&'a str>)> {
     if tail.is_empty() {
-        return (*method == Method::Get || (!operator && *method == Method::Post))
-            .then_some((None, None));
+        return matches!(method, Method::Get | Method::Post).then_some((None, None));
     }
     let mut parts = tail.strip_prefix('/')?.split('/');
     let id = parts.next()?;
-    if id.len() != 32
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
+    if !valid_application_id(id) {
         return None;
     }
     let action = parts.next();
     if parts.next().is_some() {
         return None;
     }
-    match (method, operator, action) {
-        (Method::Get, _, None)
-        | (Method::Post, false, Some("withdraw"))
-        | (Method::Post, true, Some("approve" | "decline")) => Some((Some(id), action)),
+    match (method, action) {
+        (Method::Get, None) | (Method::Post, Some("withdraw")) => Some((Some(id), action)),
         _ => None,
     }
 }
 
-fn access_policy(env: &Env, client_binding: &str) -> Result<Option<auth::ValidationPolicy>> {
-    let Ok(client) = env.var(client_binding) else {
+fn valid_application_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn access_policy(env: &Env) -> Result<Option<auth::ValidationPolicy>> {
+    let Ok(client) = env.var("SUBSCRIBE_CLIENT_ID") else {
         return Ok(None);
     };
     if client.to_string().is_empty() {
@@ -207,73 +203,6 @@ async fn access(
         return Err(auth::AuthError::Unauthorized);
     }
     auth::verify_token(token, env, policy).await
-}
-
-async fn operator(req: &Request, env: &Env) -> std::result::Result<auth::Principal, ReviewError> {
-    let mut policy = access_policy(env, "OPS_CLIENT_ID")
-        .map_err(|_| ReviewError::Invalid(auth::AuthError::Configuration))?
-        .ok_or(ReviewError::Missing)?;
-    let roster = env
-        .secret("OPS_OPERATOR_SUBJECTS")
-        .or_else(|_| env.var("OPS_OPERATOR_SUBJECTS"))
-        .map_err(|_| ReviewError::Missing)?
-        .to_string();
-    let roster: Vec<String> = serde_json::from_str(&roster)
-        .map_err(|_| ReviewError::Invalid(auth::AuthError::Configuration))?;
-    let actor = access(req, env, &policy)
-        .await
-        .map_err(ReviewError::Invalid)?;
-    if !roster.contains(&actor.subject) {
-        return Err(ReviewError::NotOperator);
-    }
-    let token = req
-        .headers()
-        .get("X-Subscribe-Ops-Assurance")
-        .ok()
-        .flatten()
-        .ok_or(ReviewError::AssuranceRequired)?;
-    let evidence = evidence(&token, domain::now()).ok_or(ReviewError::AssuranceRequired)?;
-    // The BFF checks the nonce against its login transaction; here it must be covered by the issuer signature.
-    policy.token_use = "id".into();
-    policy.required_scope = None;
-    policy.nonce = Some(evidence.nonce);
-    match auth::verify_token(&token, env, &policy).await {
-        Ok(subject) if subject == actor => Ok(actor),
-        Err(error @ (auth::AuthError::Unavailable | auth::AuthError::Configuration)) => {
-            Err(ReviewError::Invalid(error))
-        }
-        _ => Err(ReviewError::AssuranceRequired),
-    }
-}
-
-fn evidence(token: &str, now: i64) -> Option<Evidence> {
-    if token.len() > 16_384 {
-        return None;
-    }
-    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-    let evidence: Evidence = serde_json::from_slice(&payload).ok()?;
-    (evidence.acr == "urn:moesegfault:acr:passkey-uv"
-        && evidence.exp > now
-        && (now - 300..=now + 30).contains(&evidence.auth_time)
-        && (16..=128).contains(&evidence.nonce.len()))
-    .then_some(evidence)
-}
-
-fn operator_problem(error: ReviewError) -> Result<Response> {
-    match error {
-        ReviewError::Missing => missing(),
-        ReviewError::Invalid(error) => auth_problem(error),
-        ReviewError::NotOperator => problem(
-            403,
-            "operator_required",
-            "An authorized subscription operator is required.",
-        ),
-        ReviewError::AssuranceRequired => problem(
-            403,
-            "operator_assurance_required",
-            "Sign in again with a passkey.",
-        ),
-    }
 }
 
 fn auth_problem(error: auth::AuthError) -> Result<Response> {
@@ -330,7 +259,7 @@ fn requestable(env: &Env) -> Result<Vec<domain::Plan>> {
     {
         return Ok(Vec::new());
     }
-    requestable_for_review(env)
+    application_plans(env)
 }
 
 fn terms(plan: &domain::Plan) -> String {
@@ -352,35 +281,6 @@ impl Row {
         }
         Ok(out)
     }
-
-    fn conflict(&self, plans: &[domain::Plan]) -> Option<&'static str> {
-        if self.status != "pending" {
-            return None;
-        }
-        let Some(plan) = plans.iter().find(|p| p.id == self.plan_id) else {
-            return Some("plan_unavailable");
-        };
-        if terms(plan) != self.terms_digest {
-            return Some("plan_terms_changed");
-        }
-        (self.current_active == Some(1) && self.current_plan_id.as_deref() != Some(&self.plan_id))
-            .then_some("plan_conflict")
-    }
-
-    fn review(&self, plans: &[domain::Plan]) -> Result<Value> {
-        let mut out = self.public()?;
-        out["account_id"] = json!(self.account_id);
-        if self.status == "pending" {
-            out["review"] = json!({"expected_version":self.expected_version,"current_plan_id":self.current_plan_id,
-                "current_period_start":self.current_period_start,"current_period_end":self.current_period_end,
-                "proposed_period_end":self.proposed_period_end,"conflict":self.conflict(plans)});
-        }
-        if let Some(state) = &self.notification_state {
-            out["notification"] = json!({"state":state,"attempt_count":self.notification_attempt_count,
-                "message_id":self.notification_message_id,"last_error_code":self.notification_last_error_code});
-        }
-        Ok(out)
-    }
 }
 
 fn one(row: Result<Value>) -> Result<Response> {
@@ -389,12 +289,6 @@ fn one(row: Result<Value>) -> Result<Response> {
 
 fn customer_query(tail: &str) -> String {
     format!("SELECT {CUSTOMER_PROJECTION} FROM {CUSTOMER_TABLES} {tail}")
-}
-
-fn ops_query(tail: &str) -> String {
-    format!(
-        "SELECT {CUSTOMER_PROJECTION},{OPS_PROJECTION} FROM {CUSTOMER_TABLES} {OPS_TABLES} {tail}"
-    )
 }
 
 async fn customer_list(db: &D1Database, account: &str) -> Result<Response> {
@@ -553,33 +447,7 @@ async fn submit(
     )
 }
 
-async fn ops(
-    req: &Request,
-    env: &Env,
-    actor: auth::Principal,
-    id: Option<&str>,
-    action: Option<&str>,
-) -> Result<Response> {
-    let db = env.d1("BILLING_DB")?;
-    let plans = requestable_for_review(env)?;
-    let Some(id) = id else {
-        let rows = db.prepare(ops_query("ORDER BY a.status <> 'pending', CASE WHEN a.status = 'pending' THEN a.created_at ELSE -a.updated_at END, a.id LIMIT 100")).all().await?.results::<Row>()?;
-        return Response::from_json(
-            &json!({"applications":rows.iter().map(|row| row.review(&plans)).collect::<Result<Vec<_>>>()?}),
-        );
-    };
-    let query = ops_query("WHERE a.id=?1");
-    let Some(row) = stmt(&db, &query, &[id.into()])?.first::<Row>(None).await? else {
-        return missing();
-    };
-    match action {
-        Some("approve") => approve(req, &db, &actor, &plans, &query, row).await,
-        Some("decline") => decline(req, &db, &actor, &plans, &query, row).await,
-        _ => one(row.review(&plans)),
-    }
-}
-
-fn requestable_for_review(env: &Env) -> Result<Vec<domain::Plan>> {
+fn application_plans(env: &Env) -> Result<Vec<domain::Plan>> {
     let ids: Vec<String> = serde_json::from_str(&env.var("REQUESTABLE_PLAN_IDS")?.to_string())
         .map_err(|_| Error::RustError("invalid_requestable_plan_ids".into()))?;
     Ok(domain::registry(env)?
@@ -588,132 +456,172 @@ fn requestable_for_review(env: &Env) -> Result<Vec<domain::Plan>> {
         .collect())
 }
 
-async fn approve(
-    req: &Request,
-    db: &D1Database,
-    actor: &auth::Principal,
-    plans: &[domain::Plan],
-    query: &str,
-    row: Row,
-) -> Result<Response> {
-    let input = match read_json::<Approval>(&mut req.clone_mut()?).await {
-        Ok(input) if !input.expected_version.is_empty() && input.expected_version.len() <= 512 => {
-            input
-        }
-        _ => {
-            return problem(
-                400,
-                "invalid_request",
-                "Confirm the current subscription review.",
-            );
-        }
-    };
-    if row.status == "approved" {
-        return one(row.review(plans));
-    }
-    if row.status != "pending" {
-        return resolved();
-    }
-    if let Some(conflict) = row.conflict(plans) {
-        return plan_problem(conflict);
-    }
-    if row.expected_version.as_deref() != Some(&input.expected_version) {
-        return changed_review();
-    }
-    let winner = db
-        .batch(vec![
-            stmt(
-                db,
-                APPROVE,
-                &[
-                    row.id.as_str().into(),
-                    actor.issuer.as_str().into(),
-                    actor.subject.as_str().into(),
-                    row.terms_digest.as_str().into(),
-                    input.expected_version.into(),
-                    row.plan_id.as_str().into(),
-                ],
-            )?,
-            stmt(db, query, &[row.id.as_str().into()])?,
-        ])
-        .await?;
-    match winner[1].results::<Row>()?.into_iter().next() {
-        Some(saved) if saved.status == "approved" => one(saved.review(plans)),
-        Some(saved) if saved.status == "pending" => changed_review(),
-        Some(_) => resolved(),
-        None => missing(),
+impl DecisionEvent {
+    fn valid(&self, request: &Request) -> bool {
+        self.service == "subscribe"
+            && self.kind == "decision.submitted"
+            && admin::valid_intent(&self.event_id)
+            && admin::valid_intent(&self.decision_id)
+            && valid_application_id(&self.context.request_id)
+            && self.submitted_at > 0
+            && ["Idempotency-Key", "X-MoeSegFault-Event-Id"]
+                .iter()
+                .all(|header| {
+                    request.headers().get(header).ok().flatten().as_deref()
+                        == Some(self.event_id.as_str())
+                })
     }
 }
 
-async fn decline(
-    req: &Request,
+impl DecisionReceipt {
+    fn matches(&self, event: &DecisionEvent, hash: &str) -> bool {
+        self.event_id == event.event_id
+            && self.decision_id == event.decision_id
+            && self.application_id == event.context.request_id
+            && self.payload_hash == hash
+    }
+}
+
+async fn decision_event(req: &Request) -> Result<Option<DecisionEvent>> {
+    if req.method() != Method::Post
+        || req
+            .headers()
+            .get("Content-Type")?
+            .as_deref()
+            .and_then(|value| value.split(';').next())
+            .is_none_or(|value| value.trim() != "application/json")
+    {
+        return Ok(None);
+    }
+    let payload = req.clone_mut()?.text().await?;
+    // A Decisions textarea accepts 4,000 code units, including multibyte text.
+    if payload.len() > 32_768 {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<DecisionEvent>(&payload)
+        .ok()
+        .filter(|event| event.valid(req)))
+}
+
+fn decision_note(note: Option<&str>) -> Option<String> {
+    let value = note?
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        .collect::<String>();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn decision_write(
     db: &D1Database,
-    actor: &auth::Principal,
-    plans: &[domain::Plan],
-    query: &str,
-    row: Row,
-) -> Result<Response> {
-    let input: Decline = match read_json(&mut req.clone_mut()?).await {
-        Ok(input) => input,
-        Err(_) => {
-            return problem(
-                400,
-                "invalid_request",
-                "Provide a reason for declining the application.",
-            );
+    env: &Env,
+    event: &DecisionEvent,
+    hash: &str,
+) -> Result<D1PreparedStatement> {
+    let (choice, current_terms) = match event.response.choice {
+        DecisionChoice::Deny => ("deny", "{}".to_owned()),
+        DecisionChoice::Approve => {
+            let plans = application_plans(env)?
+                .iter()
+                .map(|plan| (plan.id.clone(), json!(terms(plan))))
+                .collect::<serde_json::Map<String, Value>>();
+            ("approve", serde_json::to_string(&plans)?)
         }
     };
-    let reason = input.reason.trim();
-    if reason.is_empty()
-        || reason.len() > 800
-        || reason
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\t')
-    {
+    let note = decision_note(event.response.fields.note.as_deref());
+    stmt(
+        db,
+        RECORD_DECISION,
+        &[
+            event.event_id.as_str().into(),
+            event.decision_id.as_str().into(),
+            event.context.request_id.as_str().into(),
+            choice.into(),
+            note.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+            current_terms.into(),
+            JsValue::from_f64(event.submitted_at as f64),
+            hash.into(),
+        ],
+    )
+}
+
+/// Only the named Decisions binding calls this path; the public router has no mutation.
+pub(crate) async fn decision_callback(req: &Request, env: &Env) -> Result<Response> {
+    let Some(event) = decision_event(req).await? else {
         return problem(
             400,
-            "invalid_reason",
-            "Provide a reason of 800 bytes or fewer.",
+            "invalid_decision_event",
+            "Invalid subscription decision event.",
         );
-    }
-    let winner = db
+    };
+    let hash = domain::hash(&serde_json::to_string(&event)?);
+    let db = env.d1("BILLING_DB")?;
+    let results = db
         .batch(vec![
+            decision_write(&db, env, &event, &hash)?,
             stmt(
-                db,
-                DECLINE,
+                &db,
+                DECISION_RECEIPT,
                 &[
-                    row.id.as_str().into(),
-                    actor.issuer.as_str().into(),
-                    actor.subject.as_str().into(),
-                    reason.into(),
+                    event.event_id.as_str().into(),
+                    event.decision_id.as_str().into(),
                 ],
             )?,
-            stmt(db, query, &[row.id.as_str().into()])?,
+            stmt(
+                &db,
+                DECISION_TARGET,
+                &[event.context.request_id.as_str().into()],
+            )?,
         ])
         .await?;
-    match winner[1].results::<Row>()?.into_iter().next() {
-        Some(saved) if saved.status == "declined" && saved.reason.as_deref() == Some(reason) => {
-            one(saved.review(plans))
+    let receipts = results[1].results::<DecisionReceipt>()?;
+    match receipts.as_slice() {
+        [receipt] if receipt.matches(&event, &hash) => {
+            console_log!(
+                "{}",
+                json!({
+                    "event": "application_decision_receipt",
+                    "application_id": receipt.application_id,
+                    "decision_id": receipt.decision_id,
+                    "event_id": receipt.event_id,
+                    "outcome": receipt.outcome,
+                }),
+            );
+            return Response::from_json(&json!({"outcome": receipt.outcome}));
         }
-        Some(_) => resolved(),
-        None => missing(),
+        [] => {}
+        _ => {
+            return problem(
+                409,
+                "decision_event_conflict",
+                "The decision event conflicts with its recorded receipt.",
+            );
+        }
     }
-}
-
-fn changed_review() -> Result<Response> {
-    problem(
-        409,
-        "review_changed",
-        "The subscription changed. Review the current period before approving.",
-    )
+    let target = results[2].results::<DecisionTarget>()?.into_iter().next();
+    match target {
+        // The mail can be delivered before the producer records its 202 acknowledgement.
+        Some(target) if target.decision_id.is_none() => problem(
+            503,
+            "decision_handoff_pending",
+            "The decision handoff is pending. Retry the event.",
+        ),
+        Some(target) if target.decision_id.as_deref() == Some(&event.decision_id) => problem(
+            409,
+            "decision_outside_window",
+            "The decision was submitted outside its review window.",
+        ),
+        _ => problem(
+            409,
+            "decision_target_mismatch",
+            "The decision does not belong to this application.",
+        ),
+    }
 }
 
 fn plan_problem(code: &str) -> Result<Response> {
     let title = match code {
         "plan_conflict" => "The current subscription uses a different active plan.",
-        "plan_terms_changed" => {
-            "Plan terms changed. The customer needs to confirm a new application."
-        }
         _ => "This plan is not currently taking applications.",
     };
     problem(409, code, title)
@@ -727,41 +635,32 @@ mod tests {
     fn route_families_require_an_exact_prefix_boundary() {
         assert!(matches("/v1/applications"));
         assert!(matches("/v1/applications/plans"));
-        assert!(matches("/v1/ops/applications/32"));
+        assert!(!matches("/v1/ops/applications/32"));
+        assert!(!matches("/v1/subscription-application-decisions"));
         assert!(!matches("/v1/applications-archive"));
         assert!(!matches("/v1/admin/activation-codes"));
     }
 
     #[test]
-    fn actions_cannot_cross_the_customer_and_operator_routes() {
+    fn customer_routes_only_expose_customer_actions() {
         let id = "o_XGsi3D7W2jdJ2AEtwykcjgzHG0GwKL";
         assert_eq!(
-            parse_route(&format!("/{id}"), false, &Method::Get),
+            parse_route(&format!("/{id}"), &Method::Get),
             Some((Some(id), None))
         );
         let approve = format!("/{id}/approve");
-        assert!(parse_route(&approve, true, &Method::Post).is_some());
-        assert!(parse_route(&approve, false, &Method::Post).is_none());
+        assert!(parse_route(&approve, &Method::Post).is_none());
         let withdraw = format!("/{id}/withdraw");
-        assert!(parse_route(&withdraw, false, &Method::Post).is_some());
-        assert!(parse_route(&withdraw, true, &Method::Post).is_none());
-        assert!(parse_route(&format!("/{id}/withdraw/again"), false, &Method::Post).is_none());
+        assert!(parse_route(&withdraw, &Method::Post).is_some());
+        assert!(parse_route(&format!("/{id}/withdraw/again"), &Method::Post).is_none());
     }
 
     #[test]
-    fn assurance_requires_fresh_passkey_claims() {
-        let now = 1_800_000_000;
-        let marker = "urn:moesegfault:acr:passkey-uv";
-        let token = |auth_time: i64, exp: i64, acr: &str| {
-            let payload = json!({"nonce":"a browser transaction nonce", "auth_time":auth_time, "exp":exp,"acr":acr});
-            format!(
-                "header.{}.signature",
-                URL_SAFE_NO_PAD.encode(payload.to_string())
-            )
-        };
-        assert!(evidence(&token(now - 300, now + 30, marker), now).is_some());
-        assert!(evidence(&token(now - 301, now + 30, marker), now).is_none());
-        assert!(evidence(&token(now, now, marker), now).is_none());
-        assert!(evidence(&token(now, now + 30, "password"), now).is_none());
+    fn notes_accept_unicode_and_empty_optional_values() {
+        assert_eq!(decision_note(Some(" \r\t ")), None);
+        assert_eq!(
+            decision_note(Some(" 申请已满\r\n请下月再试。")),
+            Some("申请已满\n请下月再试。".into())
+        );
     }
 }

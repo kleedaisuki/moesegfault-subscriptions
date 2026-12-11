@@ -5,11 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 const schema = readFileSync(new URL('../../migrations/subscribe/0001_sessions.sql', import.meta.url), 'utf8');
-const opsSchema = readFileSync(new URL('../../migrations/subscribe/0003_ops_assurance.sql', import.meta.url), 'utf8');
+const historicalReviewSchema = readFileSync(new URL('../../migrations/subscribe/0003_ops_assurance.sql', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../../crates/subscribe/src/store.rs', import.meta.url), 'utf8');
 const consumeSql = source.match(/prepare\("(DELETE FROM subscribe_login[^"\n]+)"\)/)?.[1];
 const sessionSql = source.match(/prepare\("(SELECT session_hash[^"\n]+)"\)/)?.[1];
-const opsSessionSql = source.match(/prepare\("(SELECT session_hash[^"\n]+ops_id_token IS NOT NULL)"\)/)?.[1];
 
 /** Fresh in-memory storage keeps tests cheap and independent of deployment secrets. */
 function database() {
@@ -53,19 +52,17 @@ test('actual session lookup enforces expiry and hash ownership on every read', (
   } finally { db.close(); }
 });
 
-test('operator lookups require assurance without including it in the legacy lookup', () => {
-  assert.ok(opsSessionSql, 'Worker operator lookup SQL must remain inspectable');
+test('historical review migration leaves the customer session lookup unchanged', () => {
   const db = database();
   try {
-    db.exec(opsSchema);
     db.prepare('INSERT INTO subscribe_sessions(session_hash,subject,access_token,csrf,expires_at) VALUES (?,?,?,?,?)')
       .run('sessionhash', 'pairwise-sub', 'server-token', 'csrf', 200);
-    const lookup = db.prepare(opsSessionSql);
-    assert.equal(lookup.get('sessionhash', 199), undefined);
+    const original = { ...db.prepare(sessionSql).get('sessionhash', 199) };
+    db.exec(historicalReviewSchema);
     db.prepare('UPDATE subscribe_sessions SET ops_id_token = ? WHERE session_hash = ?')
-      .run('server-assurance', 'sessionhash');
-    assert.equal(lookup.get('sessionhash', 199).ops_id_token, 'server-assurance');
+      .run('retired-assurance', 'sessionhash');
+    const lookup = db.prepare(sessionSql);
+    assert.deepEqual({ ...lookup.get('sessionhash', 199) }, original);
     assert.equal(lookup.get('sessionhash', 200), undefined);
-    assert.equal(db.prepare(sessionSql).get('sessionhash', 199).ops_id_token, undefined);
   } finally { db.close(); }
 });

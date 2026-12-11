@@ -34,6 +34,19 @@ pub async fn serve(request: Request, env: Env) -> Result<Response> {
 }
 
 async fn serve_with_context(request: Request, env: Env, ctx: Option<&Context>) -> Result<Response> {
+    if env
+        .var("__SUBSCRIPTION_DECISIONS_CALLBACK")
+        .is_ok_and(|value| value.to_string() == "1")
+    {
+        if request.method() != Method::Post
+            || request.url()?.path() != "/v1/subscription-application-decisions"
+        {
+            return problem(404, "not_found", "Not found");
+        }
+        return applications::decision_callback(&request, &env)
+            .await
+            .or_else(|_| problem(500, "internal_error", "Billing is temporarily unavailable"));
+    }
     let mut request = request.clone_mut()?;
     request.headers_mut()?.delete("x-billing-authenticated")?;
     let started_at_ms = worker::Date::now().as_millis();

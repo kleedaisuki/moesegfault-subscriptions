@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "moesegfault-billing-staging",
-  "main": "./crates/billing/build/worker/shim.mjs",
+  "main": "./crates/billing/entry.mjs",
   "compatibility_date": "2026-09-15",
   "workers_dev": false,
   "preview_urls": false,
@@ -14,8 +14,6 @@
   ],
   "vars": {
     "ENVIRONMENT": "staging",
-    "OPS_APP_ORIGIN": "https://subscribe-ops-staging.moesegfault.dev",
-    "OPS_CLIENT_ID": "subscribe-ops-staging",
     "SUBSCRIBE_CLIENT_ID": "subscribe-staging",
     "REQUESTABLE_PLAN_IDS": "[\"platform-monthly\",\"amail-lite\",\"amail-plus\",\"agents-go\",\"agents-plus\",\"agents-pro\"]",
     "IDENTITY_ISSUER": "https://identity-staging.moesegfault.dev",
@@ -46,6 +44,11 @@
       "binding": "NOTIFICATIONS",
       "service": "moesegfault-notifications-staging",
       "entrypoint": "NotificationsApi"
+    },
+    {
+      "binding": "DECISIONS",
+      "service": "moesegfault-decisions-staging",
+      "entrypoint": "DecisionsApi"
     }
   ],
   "triggers": {

@@ -7,18 +7,18 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { applicationModeFor } from './deployment-application-mode.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const target = process.argv[2] ?? 'staging';
 if (process.argv.length > 3 || !['staging', 'production'].includes(target)) throw new Error('Target must be staging or production.');
 if (target === 'production' && process.env.PRODUCTION_DEPLOY_CONFIRM !== 'production-only') throw new Error('Production requires explicit deployment confirmation.');
-const applicationMode = target === 'production' ? (process.env.PRODUCTION_APPLICATION_MODE ?? 'enabled') : 'enabled';
-if (!['enabled', 'paused'].includes(applicationMode)) throw new Error('Production application mode must be enabled or paused.');
+const applicationMode = applicationModeFor(target);
 const suffix = target === 'production' ? '.production' : '';
 const realmSuffix = target === 'staging' ? '-staging' : '';
-const serviceNames = ['billing', 'subscribe-ops', 'subscribe'];
-const fileFor = service => `wrangler.${service === 'subscribe-ops' ? 'subscribe.ops' : service}${suffix}.jsonc`;
-for (const path of ['crates/billing/build/worker/shim.mjs', 'crates/subscribe/build/worker/shim.mjs', 'apps/subscribe/dist/index.html']) {
+const serviceNames = ['billing', 'subscribe'];
+const fileFor = service => `wrangler.${service}${suffix}.jsonc`;
+for (const path of ['crates/billing/entry.mjs', 'crates/billing/build/worker/shim.mjs', 'crates/subscribe/build/worker/shim.mjs', 'apps/subscribe/dist/index.html']) {
   if (!existsSync(new URL(`../${path}`, import.meta.url))) throw new Error(`Missing verified artifact: ${path}`);
 }
 const source = readFileSync(new URL('../.temp/release/source-revision.txt', import.meta.url), 'utf8').trim();
@@ -29,7 +29,10 @@ for (const service of serviceNames) {
   const database = config.d1_databases[0];
   if (config.name !== name || config.vars.ENVIRONMENT !== target || database.database_name !== `moesegfault-${service}-${target}`) throw new Error('Deployment configuration does not match the explicit environment.');
   if (!/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(database.database_id) || database.database_id === '00000000-0000-0000-0000-000000000000') throw new Error(`Provision the ${target} ${service} database before release.`);
-  if (service === 'subscribe-ops' && (config.vars.APP_ROLE !== 'ops' || config.vars.APP_ORIGIN !== `https://subscribe-ops${realmSuffix}.moesegfault.dev` || config.vars.CLIENT_ID !== `subscribe-ops${realmSuffix}`)) throw new Error('Ops configuration does not match the environment-paired client.');
+  if (service === 'billing') {
+    const decisions = config.services?.find(binding => binding.binding === 'DECISIONS');
+    if (decisions?.service !== `moesegfault-decisions${realmSuffix}` || decisions.entrypoint !== 'DecisionsApi') throw new Error('Billing Decisions binding does not match the explicit environment.');
+  }
 }
 
 /** Execute pinned Wrangler via Node directly; no shell interpolation or local recompilation. */
@@ -41,8 +44,7 @@ function wrangler(...args) {
 }
 
 for (const [service, required] of [
-  ['billing', ['ADMIN_EMAIL', 'BILLING_ADMIN_KEY', 'APPLICATION_MAIL_OUTBOX_KEY', 'OPS_OPERATOR_SUBJECTS']],
-  ['subscribe-ops', ['CLIENT_PRIVATE_KEY_JWK']],
+  ['billing', ['ADMIN_EMAIL', 'BILLING_ADMIN_KEY', 'APPLICATION_MAIL_OUTBOX_KEY']],
   ['subscribe', ['CLIENT_PRIVATE_KEY_JWK']],
 ]) {
   const list = spawnSync(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'secret', 'list', '--config', fileFor(service)], {
@@ -68,7 +70,7 @@ for (const service of serviceNames) {
 }
 {
   const { verifyCaptureSettings } = await import('./deployment-capture-readback.mjs');
-  const capture = await verifyCaptureSettings({account: process.env.CLOUDFLARE_ACCOUNT_ID, token: process.env.CLOUDFLARE_API_TOKEN, target, includeOps: serviceNames.includes('subscribe-ops')});
+  const capture = await verifyCaptureSettings({account: process.env.CLOUDFLARE_ACCOUNT_ID, token: process.env.CLOUDFLARE_API_TOKEN, target});
   for (const result of capture) process.stdout.write(`${target} capture readback: ${JSON.stringify(result)}\n`);
 }
 process.env.DEPLOYMENT_SMOKE_TARGET = target;

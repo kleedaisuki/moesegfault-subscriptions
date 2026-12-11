@@ -1,7 +1,7 @@
-"""Exercise the deployed staging subscription application and passkey approval flow.
+"""Exercise hosted staging from customer submission through the received Decisions email and grant.
 
 See docs/deployment/staging-application-journey.md for the private mailbox bridge.
-Only public staging origins are accepted; no HTTP routes are mocked.
+Only real staging origins are used; no HTTP routes are mocked.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import secrets
 import shutil
 import sys
 from datetime import datetime, timezone
-from ipaddress import IPv4Address
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -26,15 +25,13 @@ from uuid import uuid4
 from playwright.sync_api import Browser, CDPSession, Page, Playwright, Response, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PRIVATE = ROOT / ".temp/staging-applications/private"
+DEFAULT_PRIVATE = ROOT / ".temp/staging-application-decisions/private"
 SUBSCRIBE = "https://subscribe-staging.moesegfault.dev"
-OPS = "https://subscribe-ops-staging.moesegfault.dev"
+DECISIONS = "https://decisions-staging.moesegfault.dev"
 LOGIN = "https://login-staging.moesegfault.dev"
 IDENTITY = "https://identity-staging.moesegfault.dev"
 AGENTS = "https://adash-staging.moesegfault.dev"
 APP_PATH = "/api/applications"
-OPS_PATH = "/api/ops/applications"
-ROLES = ("applicant", "reviewer")
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,128}")
 PLAN_PATTERN = re.compile(r"[a-z0-9-]{1,80}")
 
@@ -78,11 +75,7 @@ def wait_input(path: Path, timeout: int) -> str:
 
 def launch(playwright: Playwright, show: bool) -> Browser:
     executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE") or shutil.which("chromium")
-    flags = ["--no-sandbox"]
-    edge = os.environ.get("SUBSCRIPTIONS_E2E_OPS_EDGE_IPV4")
-    if edge:
-        flags.append(f"--host-resolver-rules=MAP {urlsplit(OPS).hostname} {IPv4Address(edge)}")
-    return playwright.chromium.launch(headless=not show, executable_path=executable, args=flags)
+    return playwright.chromium.launch(headless=not show, executable_path=executable, args=["--no-sandbox"])
 
 
 def browser_page(browser: Browser, credentials: Path | None = None) -> tuple[Page, CDPSession, str]:
@@ -253,30 +246,29 @@ INSERT INTO audit_archive_outbox(audit_event_id,r2_object_key,next_attempt_at)
 
 def prepare_fixtures(browser: Browser, private: Path) -> None:
     fixture_path = private / "identity-staging-fixtures.sql"
-    require(not fixture_path.exists() and not any((private / f"{role}.passkey.json").exists() for role in ROLES),
-            "Existing fixtures or credentials found.")
-    fixtures = [fixture_person(browser, private, role) for role in ROLES]
-    fixture_path.write_text("-- Scope: moesegfault-identity-staging only; synthetic accounts, no email identifiers.\n"
-                            + "\n".join(row[3] for row in fixtures), encoding="utf-8")
+    require(not fixture_path.exists() and not (private / "applicant.passkey.json").exists(),
+            "Existing applicant fixture or credential found.")
+    principal, authenticator_id, username, sql = fixture_person(browser, private, "applicant")
+    fixture_path.write_text("-- Scope: moesegfault-identity-staging only; synthetic account, no email identifiers.\n" + sql,
+                            encoding="utf-8")
     cleanup_path = private / "identity-staging-suspend-fixtures.sql"
-    cleanup: list[str] = []
-    for principal, authenticator_id, username, _ in fixtures:
-        audit = str(uuid4())
-        cleanup.extend([
-            "INSERT INTO security_audit_events "
-            "(audit_event_id,event_name,occurred_at,observed_at,subject_principal_id,authenticator_id,outcome,correlation_id,policy_revision,context_json) "
-            f"SELECT '{audit}','identity.staging_fixture.suspended',unixepoch(),unixepoch(),p.principal_id,'{authenticator_id}',"
-            f"'success','{audit}',1,json_object('suite','subscription_applications') FROM principals p "
-            f"JOIN identifiers i ON p.principal_id=i.principal_id AND i.kind='username' AND i.normalized_value='{username}' "
-            f"WHERE p.principal_id='{principal}' AND p.lifecycle_state='active';",
-            "INSERT INTO audit_archive_outbox(audit_event_id,r2_object_key,next_attempt_at) "
-            f"SELECT audit_event_id,printf('security-audit/unix-day-%d/%s.json',CAST(unixepoch()/86400 AS INTEGER),audit_event_id),unixepoch() "
-            f"FROM security_audit_events WHERE audit_event_id='{audit}';",
-            "UPDATE principals SET lifecycle_state='suspended',updated_at=unixepoch(),state_changed_at=unixepoch() "
-            f"WHERE principal_id=(SELECT subject_principal_id FROM security_audit_events WHERE audit_event_id='{audit}');",
-        ])
-    cleanup_path.write_text("-- Scope: exact synthetic staging fixtures only.\n" + "\n".join(cleanup) + "\n", encoding="utf-8")
-    print("Prepared two staging-only synthetic principals with genuine ES256 passkeys. Identity has not been mutated.", flush=True)
+    audit = str(uuid4())
+    cleanup_path.write_text(
+        "-- Scope: exact synthetic staging applicant only.\n"
+        "INSERT INTO security_audit_events "
+        "(audit_event_id,event_name,occurred_at,observed_at,subject_principal_id,authenticator_id,outcome,correlation_id,policy_revision,context_json) "
+        f"SELECT '{audit}','identity.staging_fixture.suspended',unixepoch(),unixepoch(),p.principal_id,'{authenticator_id}',"
+        f"'success','{audit}',1,json_object('suite','subscription_applications') FROM principals p "
+        f"JOIN identifiers i ON p.principal_id=i.principal_id AND i.kind='username' AND i.normalized_value='{username}' "
+        f"WHERE p.principal_id='{principal}' AND p.lifecycle_state='active';\n"
+        "INSERT INTO audit_archive_outbox(audit_event_id,r2_object_key,next_attempt_at) "
+        f"SELECT audit_event_id,printf('security-audit/unix-day-%d/%s.json',CAST(unixepoch()/86400 AS INTEGER),audit_event_id),unixepoch() "
+        f"FROM security_audit_events WHERE audit_event_id='{audit}';\n"
+        "UPDATE principals SET lifecycle_state='suspended',updated_at=unixepoch(),state_changed_at=unixepoch() "
+        f"WHERE principal_id=(SELECT subject_principal_id FROM security_audit_events WHERE audit_event_id='{audit}');\n",
+        encoding="utf-8",
+    )
+    print("Prepared one staging-only synthetic applicant with a genuine ES256 passkey. SQL was saved locally.", flush=True)
 
 
 def api_get(page: Page, path: str) -> tuple[int, dict[str, Any]]:
@@ -284,15 +276,6 @@ def api_get(page: Page, path: str) -> tuple[int, dict[str, Any]]:
         const response = await fetch(path, {cache: 'no-store', credentials: 'same-origin'});
         return [response.status, await response.json()];
     }""", path)
-    return int(status), payload
-
-
-def api_post(page: Page, path: str, csrf: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    status, payload = page.evaluate("""async ({path, csrf, body}) => {
-        const response = await fetch(path, {method: 'POST', credentials: 'same-origin',
-            headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf}, body: JSON.stringify(body)});
-        return [response.status, await response.json()];
-    }""", {"path": path, "csrf": csrf, "body": body})
     return int(status), payload
 
 
@@ -316,54 +299,55 @@ def login(page: Page, origin: str, path: str, storage: tuple[CDPSession, str, Pa
     return session
 
 
-def roster_subject(browser: Browser, private: Path) -> None:
-    credentials = private / "reviewer.passkey.json"
+def applicant_page(browser: Browser, private: Path) -> Page:
+    credentials = private / "applicant.passkey.json"
     page, cdp, authenticator = browser_page(browser, credentials)
-    session = login(page, OPS, "/ops", (cdp, authenticator, credentials))
-    subject = session.get("user", {}).get("sub")
-    require(isinstance(subject, str) and bool(subject), "Reviewer session did not supply its verified Ops subject.")
-    write_private(private / "reviewer.subject.json", {"subject": subject})
-    print("Reviewer passkey session verified; pairwise subject saved privately for staging-only roster.", flush=True)
+    login(page, SUBSCRIBE, "/", (cdp, authenticator, credentials))
+    return page
 
 
-def valid_review_url(value: str, request_id: str) -> bool:
-    link = urlsplit(value)
-    return (link.scheme == "https" and link.netloc == urlsplit(OPS).netloc
-            and link.path == f"/applications/{request_id}" and not link.query and not link.fragment)
+def click_review_email(page: Page, html: str, request_id: str, expected_digest: str | None = None) -> str:
+    # Preserve the actual anchor and its text while keeping the message body inert.
+    page.set_content("""<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">""" + html,
+      wait_until="domcontentloaded")
+    require(request_id in page.locator("body").inner_text(), "Received mail is for a different application.")
+    button = page.get_by_role("link", name="查看并回复", exact=True)
+    href = button.get_attribute("href")
+    if href is None or not re.fullmatch(re.escape(DECISIONS) + r"/d/[A-Za-z0-9_-]{43}", href):
+        raise RuntimeError("Received button is outside the staging Decisions capability route.")
+    digest = hashlib.sha256(href.encode()).hexdigest()
+    require(expected_digest is None or digest == expected_digest, "Received button does not match the previously verified Decision.")
+    with page.expect_navigation(url=href, wait_until="domcontentloaded") as opened:
+        button.click()
+    require(opened.value is not None and opened.value.status == 200 and page.url == href,
+            "The original mail button did not open the live Decisions page.")
+    return digest
+
+
+def expect_completed(page: Page) -> None:
+    page.get_by_role("heading", name="已提交回复", exact=True).wait_for()
+    require(page.locator("form").count() == 0, "A completed Decision still allows submission.")
 
 
 def verify_review_email(browser: Browser, private: Path, html: Path) -> None:
     receipt = json.loads((private / "application.result.json").read_text(encoding="utf-8"))
     request_id = receipt["application_id"]
-    require(ID_PATTERN.fullmatch(request_id) and receipt["application_approved"], "Expected the original approved application receipt.")
-    credentials = private / "reviewer.passkey.json"
-    reviewer, cdp, authenticator = browser_page(browser, credentials)
-    reviewer.set_content(html.read_text(encoding="utf-8"), wait_until="domcontentloaded")
-    button = reviewer.get_by_role("link", name="审核申请", exact=True)
-    href = button.get_attribute("href")
-    require(href is not None and valid_review_url(href, request_id), "The received button does not identify this staging application.")
-    with reviewer.expect_navigation(url=href, wait_until="domcontentloaded") as opened:
-        button.click()
-    require(opened.value is not None and opened.value.status == 200, "The received button did not open the live review page.")
-
-    expected_api_path = f"{OPS_PATH}/{request_id}"
-    with reviewer.expect_response(lambda r: matches_response(r, OPS, expected_api_path, "GET"), timeout=30_000) as loaded:
-        reviewer.get_by_role("link", name=re.compile("sign in", re.I)).first.click()
-        reviewer.wait_for_url(re.compile(re.escape(LOGIN) + r"/.*"))
-        authenticate(reviewer, (cdp, authenticator, credentials))
-        reviewer.wait_for_url(href, timeout=30_000)
-    check_status(loaded.value, (200,), "Open the received review link as the staged reviewer")
-    application = loaded.value.json()["application"]
-    grant = application.get("grant")
-    require(application["id"] == request_id and application["status"] == "approved"
-            and application["plan_id"] == "agents-go" and bool(grant)
-            and grant["plan_id"] == "agents-go", "The email opened a different application or grant.")
-    reviewer.locator("main").get_by_text(re.compile(r"^(Approved|已批准)$")).first.wait_for()
+    require(ID_PATTERN.fullmatch(request_id) and receipt["application_approved"], "Expected an approved application receipt.")
+    applicant = applicant_page(browser, private)
+    reviewer = browser.new_context(java_script_enabled=False).new_page()
+    click_review_email(reviewer, html.read_text(encoding="utf-8"), request_id, receipt["decision_link_digest"])
+    expect_completed(reviewer)
+    status, observed = api_get(applicant, f"{APP_PATH}/{request_id}")
+    application = observed.get("application", {})
+    require(status == 200 and application.get("status") == "approved"
+            and application.get("grant", {}).get("id") == receipt["grant_id"],
+            "The original email and the applicant no longer show the same committed grant.")
     write_private(private / "application.email-click.json", {
         "checked_at": now(), "application_id": request_id, "received_button_clicked": True,
-        "application_status": application["status"], "plan_id": application["plan_id"],
+        "application_status": application["status"], "grant_id": receipt["grant_id"],
     })
-    print("The original received email button opened the matching staging application and showed Approved after passkey login.", flush=True)
+    print("The original email button showed a completed Decision; Subscribe confirmed the same approved application and grant.", flush=True)
 
 
 def submit_application(page: Page, private: Path, plan: str, resume: bool) -> str:
@@ -389,72 +373,67 @@ def submit_application(page: Page, private: Path, plan: str, resume: bool) -> st
     return str(request_id)
 
 
-def run_journey(browser: Browser, private: Path, plan: str, timeout: int, direct: bool, resume: bool) -> None:
-    credentials = private / "applicant.passkey.json"
-    applicant, cdp, authenticator = browser_page(browser, credentials)
-    applicant_storage = (cdp, authenticator, credentials)
-    login(applicant, SUBSCRIBE, "/", applicant_storage)
+def wait_for_approval(page: Page, request_id: str, timeout: int) -> dict[str, Any]:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        status, response = api_get(page, f"{APP_PATH}/{request_id}")
+        require(status == 200, "Applicant could not re-read the submitted application.")
+        application = response["application"]
+        if application["status"] == "approved":
+            return application
+        require(application["status"] == "pending", "The application was resolved without approval.")
+        sleep(1)
+    raise RuntimeError("Decisions accepted the response; Billing approval did not appear before the deadline.")
+
+
+def active_grant(page: Page, plan: str, grant: dict[str, Any]) -> None:
+    status, fresh = api_get(page, "/api/billing")
+    require(status == 200, "Applicant could not re-read Billing.")
+    active = [item for item in fresh["subscriptions"] if item["plan_id"] == plan and item["status"] == "active"]
+    require(len(active) == 1 and active[0]["id"] == grant["id"]
+            and active[0]["current_period_end"] == grant["current_period_end"],
+            "The account did not show exactly one matching active grant.")
+
+
+def run_journey(browser: Browser, private: Path, plan: str, timeout: int, resume: bool) -> None:
+    applicant = applicant_page(browser, private)
     request_id = submit_application(applicant, private, plan, resume)
     status, before = api_get(applicant, "/api/billing")
     require(status == 200 and not any(item["plan_id"] == plan and item["status"] == "active"
                                     for item in before["subscriptions"]), "Use a fresh staging fixture for a new grant.")
-    print("Application submitted and verified pending without an active grant.", flush=True)
+    print("Application submitted and verified pending without an active grant. Waiting for the controlled receipt.", flush=True)
 
-    mail_received = not direct
-    if direct:
-        receipt = json.loads(wait_input(private / "application.provider-sent.json", timeout))
-        require(receipt.get("application_id") == request_id and receipt.get("state") == "sent", "Provider proof does not match this application.")
-    review_url = f"{OPS}/applications/{request_id}" if direct else wait_input(private / "application.review-link", timeout)
-    require(valid_review_url(review_url, request_id), "Review link must identify this exact staging application.")
-    credentials = private / "reviewer.passkey.json"
-    reviewer, cdp, authenticator = browser_page(browser, credentials)
-    reviewer_storage = (cdp, authenticator, credentials)
-    reviewer.goto(review_url, wait_until="domcontentloaded")
-    scanner = reviewer.context.new_page()
-    denied = scanner.goto(f"{OPS}{OPS_PATH}/{request_id}", wait_until="domcontentloaded")
-    require(denied is not None and denied.status in (401, 403), "The unverified review link could access application details.")
-    scanner.close()
+    message = wait_input(private / "application.review-email.html", timeout)
+    reviewer = browser.new_context(java_script_enabled=False).new_page()
+    decision_link_digest = click_review_email(reviewer, message, request_id)
+    reviewer.get_by_role("heading", name=re.compile(re.escape(request_id))).wait_for()
+    reviewer.get_by_role("radio", name="批准并开通订阅", exact=True).check()
     status, pending = api_get(applicant, f"{APP_PATH}/{request_id}")
-    require(status == 200 and pending["application"]["status"] == "pending", "Opening the review link changed the pending application.")
-    print("The real Ops link is read-only before authenticated review.", flush=True)
-    if reviewer.url.startswith(LOGIN + "/"):
-        authenticate(reviewer, reviewer_storage)
-    else:
-        sign_in = reviewer.get_by_role("link", name=re.compile("sign in", re.I))
-        sign_in.first.click()
-        authenticate(reviewer, reviewer_storage)
-    reviewer.wait_for_url(re.compile(re.escape(review_url) + r"(?:[?#].*)?$"), timeout=30_000)
-    with reviewer.expect_response(lambda response: matches_response(response, OPS, f"{OPS_PATH}/{request_id}/approve")) as approved:
-        reviewer.get_by_role("button", name=re.compile("approve", re.I)).first.click()
-    check_status(approved.value, (200,), "Approve and grant")
-    approved_application = approved.value.json()["application"]
-    require(approved_application["status"] == "approved", "Review did not commit approval.")
-    status, reviewer_session = api_get(reviewer, "/api/session")
-    require(status == 200 and reviewer_session.get("csrfToken"), "No current reviewer CSRF state.")
-    replay_status, replay = api_post(reviewer, f"{OPS_PATH}/{request_id}/approve", reviewer_session["csrfToken"], approved.value.request.post_data_json)
-    require(replay_status == 200 and replay["application"].get("grant") == approved_application.get("grant"),
-            "Same approval did not recover its original receipt.")
+    require(status == 200 and pending["application"]["status"] == "pending",
+            "Opening the invitation or selecting a choice changed the pending application.")
+    with reviewer.expect_response(lambda response: matches_response(response, DECISIONS, r"/d/[A-Za-z0-9_-]{43}/submit")) as submitted:
+        reviewer.get_by_role("button", name="确认并提交", exact=True).click()
+    check_status(submitted.value, (303,), "Confirm approval in Decisions")
+    expect_completed(reviewer)
+    approved = wait_for_approval(applicant, request_id, timeout)
+    grant = approved["grant"]
+    require(approved["id"] == request_id and approved["plan_id"] == plan and isinstance(grant, dict),
+            "The approved request does not match the submitted application.")
+    active_grant(applicant, plan, grant)
 
-    status, fresh = api_get(applicant, "/api/billing")
-    if status == 401:
-        login(applicant, SUBSCRIBE, "/account", applicant_storage)
-        status, fresh = api_get(applicant, "/api/billing")
-    require(status == 200, "Applicant could not re-read Billing.")
-    active = [item for item in fresh["subscriptions"] if item["plan_id"] == plan and item["status"] == "active"]
-    require(len(active) == 1, "Approval did not create exactly one matching active grant.")
-    grant = approved_application["grant"]
-    require(active[0]["id"] == grant["id"] and active[0]["current_period_end"] == grant["current_period_end"],
-            "Billing read and approval receipt report different subscription outcomes.")
-    application_status, observed = api_get(applicant, f"{APP_PATH}/{request_id}")
-    require(application_status == 200 and observed["application"]["status"] == "approved", "Applicant did not see committed approval.")
+    reopened = browser.new_context(java_script_enabled=False).new_page()
+    click_review_email(reopened, message, request_id, decision_link_digest)
+    expect_completed(reopened)
+    active_grant(applicant, plan, grant)
     applicant.goto(f"{SUBSCRIBE}/#activate", wait_until="domcontentloaded")
     applicant.locator("#activation-code").wait_for()
     write_private(private / "application.result.json", {
-        "completed_at": now(), "mailbox_link_observed": mail_received, "application_approved": True,
-        "unauthenticated_link_read_only": True, "active_grant_observed": True, "approval_replay_matched": True,
-        "legacy_code_entry_visible": True, "application_id": request_id,
+        "completed_at": now(), "mailbox_button_clicked": True, "application_approved": True,
+        "pending_until_confirmation": True, "active_grant_observed": True,
+        "same_button_reopened_completed": True, "legacy_code_entry_visible": True,
+        "application_id": request_id, "grant_id": grant["id"], "decision_link_digest": decision_link_digest,
     })
-    print("Reviewer approved, and applicant observed one matching active grant and the approved request.", flush=True)
+    print("The real email button approved the application in Decisions; Subscribe showed one matching grant and the legacy code entry.", flush=True)
 
 
 def verify_agents(browser: Browser, private: Path, tier: str) -> None:
@@ -486,14 +465,11 @@ def main() -> int:
     parser.add_argument("--wait", type=int, default=420, help="Seconds to await the mailbox bridge.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     enrollment = subparsers.add_parser("enroll")
-    enrollment.add_argument("role", choices=ROLES)
+    enrollment.add_argument("role", choices=("applicant",))
     subparsers.add_parser("prepare-fixtures", help="Generate private local artifacts for reviewed staging fixture provisioning.")
-    subparsers.add_parser("reviewer-subject")
     run = subparsers.add_parser("run")
     run.add_argument("--plan", default="agents-go")
     run.add_argument("--resume", action="store_true", help="Continue the same privately recorded pending application.")
-    run.add_argument("--verified-provider-only", action="store_true",
-                     help="Open deterministic review URL without claiming inbox observation; check provider separately.")
     agents = subparsers.add_parser("verify-agents", help="Read the real downstream account and test the registered Agents return.")
     agents.add_argument("--tier", choices=("go", "plus", "pro"), default="go")
     email = subparsers.add_parser("verify-review-email", help="Click the original received HTML action and read the matching approved application.")
@@ -508,14 +484,12 @@ def main() -> int:
                 enroll(browser, private, args.role, args.wait)
             elif args.command == "prepare-fixtures":
                 prepare_fixtures(browser, private)
-            elif args.command == "reviewer-subject":
-                roster_subject(browser, private)
             elif args.command == "verify-agents":
                 verify_agents(browser, private, args.tier)
             elif args.command == "verify-review-email":
                 verify_review_email(browser, private, args.html)
             else:
-                run_journey(browser, private, args.plan, args.wait, args.verified_provider_only, args.resume)
+                run_journey(browser, private, args.plan, args.wait, args.resume)
         finally:
             browser.close()
     return 0

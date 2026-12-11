@@ -23,7 +23,7 @@ against the synthetic Billing fixture: public selection, recovery from lost
 acknowledgement, status versus actual ownership, renewal/withdrawal, and the
 legacy activation link. `scripts/tests/browser-redesign.mjs` still exercises the
 legacy portal when the application registry is disabled. Neither fixture replaces
-the live staging Notification and Ops approval acceptance journey.
+the live staging Decisions email and approval acceptance journey.
 
 ## Scope and trust boundaries
 

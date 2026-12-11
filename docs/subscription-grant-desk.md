@@ -1,11 +1,10 @@
 # Subscription grant desk
 
-Status: proposed, 2026-12-11. The CLI and current redemption flow remain the deployed behavior.
-
-The [application-first portal](subscription-applications.md) makes account-bound
-customer applications the routine source of grants. This desk remains the approval
-and fulfillment surface, with direct grants and claim links as operator-initiated
-alternatives.
+Status: archived proposal, 2026-12-11. The [application-first workflow](subscription-applications.md)
+uses Decisions email links for customer applications in place of a separate grant
+desk. The existing CLI, issued links, and redemption flow remain supported. The
+remainder records the original operator-desk proposal rather than the deployed
+approval procedure.
 
 ## Decision
 

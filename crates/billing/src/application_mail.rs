@@ -1,11 +1,10 @@
-//! Durable application-to-Notifications handoff; provider delivery belongs to Notifications.
+//! Durable application-to-Decisions handoff; Decisions owns the private invitation and response.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{StreamExt, future::Either, stream};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::{pin::pin, time::Duration};
-use url::Url;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{D1Database, Delay, Env, Fetcher, Method, RequestInit, RequestRedirect, console_log};
@@ -14,7 +13,8 @@ use crate::domain;
 
 const MAX_ATTEMPTS: i64 = 12;
 const LEASE_SECONDS: i64 = 90;
-const DELIVERY_SECONDS: i64 = 86_400;
+const DECISION_LIFETIME_SECONDS: i64 = 7 * 86_400;
+const CALLBACK_PATH: &str = "/v1/subscription-application-decisions";
 
 type MailResult<T> = std::result::Result<T, Failure>;
 
@@ -53,6 +53,7 @@ struct Job {
     plan_label: String,
     duration_days: i64,
     created_at: i64,
+    submitted_at: i64,
     attempt_count: i64,
     payload: Option<String>,
 }
@@ -63,38 +64,59 @@ struct Candidate {
 }
 
 #[derive(Serialize)]
-struct Message {
+struct Decision<'a> {
     service: &'static str,
     sender: &'static str,
     to: String,
-    template: &'static str,
     locale: &'static str,
-    subject: String,
-    title: &'static str,
+    title: String,
     body: String,
     expires_at: i64,
-    action: Action,
+    choices: [Choice; 2],
+    fields: [Field; 1],
+    callback: Callback,
+    context: DecisionContext<'a>,
 }
 
 #[derive(Serialize)]
-struct Action {
+struct Choice {
+    value: &'static str,
     label: &'static str,
-    url: String,
+}
+
+#[derive(Serialize)]
+struct Field {
+    name: &'static str,
+    label: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    required: bool,
+}
+
+#[derive(Serialize)]
+struct Callback {
+    binding: &'static str,
+    path: &'static str,
+}
+
+#[derive(Serialize)]
+struct DecisionContext<'a> {
+    request_id: &'a str,
 }
 
 #[derive(Deserialize)]
 struct Receipt {
-    message_id: String,
+    decision_id: String,
+    expires_at: i64,
     state: ReceiptState,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReceiptState {
-    Queued,
-    Sending,
-    Sent,
-    Failed,
+    Pending,
+    Submitted,
+    Expired,
 }
 
 /// Try immediate handoff after committing an application and its outbox row.
@@ -151,7 +173,7 @@ async fn deliver_job(env: &Env, db: &D1Database, id: &str) -> MailResult<()> {
     let now = domain::now();
     let token = domain::random_token().map_err(|_| Failure::retry("lease_token_unavailable"))?;
     let job = db
-        .prepare("UPDATE application_notification_outbox SET state='sending',lease_token=?2,lease_until=?3,attempt_count=attempt_count+1,updated_at=?4 WHERE application_id=?1 AND attempt_count<?5 AND ((state='queued' AND next_attempt_at<=?4) OR (state='sending' AND lease_until<=?4)) RETURNING plan_label,duration_days,created_at,attempt_count,payload")
+        .prepare("UPDATE application_notification_outbox SET state='sending',lease_token=?2,lease_until=?3,attempt_count=attempt_count+1,updated_at=?4 WHERE application_id=?1 AND attempt_count<?5 AND ((state='queued' AND next_attempt_at<=?4) OR (state='sending' AND lease_until<=?4)) RETURNING plan_label,duration_days,created_at,attempt_count,payload,(SELECT created_at FROM subscription_applications WHERE id=?1) AS submitted_at")
         .bind(&[id.into(), token.as_str().into(), timestamp(now + LEASE_SECONDS), timestamp(now), timestamp(MAX_ATTEMPTS)])
         .map_err(Failure::storage)?
         .first::<Job>(None)
@@ -170,8 +192,8 @@ async fn dispatch(
     job: &Job,
 ) -> MailResult<Receipt> {
     let service = env
-        .get_binding::<Fetcher>("NOTIFICATIONS")
-        .map_err(|_| Failure::retry("notifications_binding_unavailable"))?;
+        .get_binding::<Fetcher>("DECISIONS")
+        .map_err(|_| Failure::retry("decisions_binding_unavailable"))?;
     let payload = retry_payload(env, db, id, lease, job).await?;
     let mut request = RequestInit::new();
     request
@@ -191,32 +213,37 @@ async fn dispatch(
         .set("x-moesegfault-correlation-id", id)
         .map_err(Failure::storage)?;
     let timeout = pin!(Delay::from(Duration::from_secs(15)));
-    let send = pin!(forward(&service, request));
+    let send = pin!(forward(
+        &service,
+        request,
+        job.created_at + DECISION_LIFETIME_SECONDS
+    ));
     match futures_util::future::select(send, timeout).await {
         Either::Left((result, _)) => result,
-        Either::Right(_) => Err(Failure::retry("notifications_timeout")),
+        Either::Right(_) => Err(Failure::retry("decisions_timeout")),
     }
 }
 
-async fn forward(service: &Fetcher, request: RequestInit) -> MailResult<Receipt> {
+async fn forward(service: &Fetcher, request: RequestInit, expires_at: i64) -> MailResult<Receipt> {
     let mut response = service
-        .fetch("https://notifications.internal/v1/messages", Some(request))
+        .fetch("https://decisions.internal/v1/decisions", Some(request))
         .await
-        .map_err(|_| Failure::retry("notifications_unavailable"))?;
+        .map_err(|_| Failure::retry("decisions_unavailable"))?;
     match response.status_code() {
         202 => {
             let receipt = response
                 .json::<Receipt>()
                 .await
-                .map_err(|_| Failure::retry("notification_receipt_invalid"))?;
-            if !valid_receipt_id(&receipt.message_id) {
-                return Err(Failure::retry("notification_receipt_invalid"));
+                .map_err(|_| Failure::retry("decision_receipt_invalid"))?;
+            if !valid_receipt_id(&receipt.decision_id) || receipt.expires_at != expires_at {
+                return Err(Failure::retry("decision_receipt_invalid"));
             }
             Ok(receipt)
         }
-        409 => Err(Failure::permanent("notification_intent_conflict")),
-        400 | 415 | 422 => Err(Failure::permanent("notification_payload_rejected")),
-        _ => Err(Failure::retry("notifications_unavailable")),
+        409 => Err(Failure::permanent("decision_intent_conflict")),
+        400 | 415 | 422 => Err(Failure::permanent("decision_payload_rejected")),
+        403 => Err(Failure::retry("decision_callback_unavailable")),
+        _ => Err(Failure::retry("decisions_unavailable")),
     }
 }
 
@@ -231,21 +258,18 @@ async fn retry_payload(
     if let Some(payload) = &job.payload {
         return crypto.open(id, payload).await;
     }
-    if domain::now() >= job.created_at + DELIVERY_SECONDS {
-        return Err(Failure::permanent("notification_intent_expired"));
+    if domain::now() >= job.created_at + DECISION_LIFETIME_SECONDS {
+        return Err(Failure::permanent("decision_intent_expired"));
     }
-    let origin = env
-        .var("OPS_APP_ORIGIN")
-        .map_err(|_| Failure::retry("ops_origin_unconfigured"))?;
     let to =
         crate::admin::destination(env).map_err(|_| Failure::retry("admin_email_unconfigured"))?;
-    let submitted_at = js_sys::Date::new(&timestamp(job.created_at * 1000))
+    let submitted_at = js_sys::Date::new(&timestamp(job.submitted_at * 1000))
         .to_iso_string()
         .as_string()
         .ok_or_else(|| Failure::permanent("application_timestamp_invalid"))?;
-    let message = make_message(id, job, &origin.to_string(), to, &submitted_at)?;
+    let decision = make_decision(id, job, to, &submitted_at)?;
     let payload =
-        serde_json::to_string(&message).map_err(|_| Failure::permanent("payload_encoding"))?;
+        serde_json::to_string(&decision).map_err(|_| Failure::permanent("payload_encoding"))?;
     let sealed = crypto.seal(id, &payload).await?;
     // Freeze before the first network call. The original intent survives an ambiguous acknowledgement.
     let frozen = db.prepare("UPDATE application_notification_outbox SET payload=?3 WHERE application_id=?1 AND state='sending' AND lease_token=?2 AND payload IS NULL RETURNING application_id")
@@ -268,16 +292,15 @@ async fn settle(
     result: MailResult<Receipt>,
 ) -> MailResult<()> {
     let now = domain::now();
-    let (state, next, message, error) = match result {
-        Ok(receipt) => {
-            let error = matches!(receipt.state, ReceiptState::Failed)
-                .then_some("notification_delivery_failed");
-            ("accepted", now, Some(receipt.message_id), error)
+    let (state, next, receipt, error) = match result {
+        Ok(receipt) if matches!(receipt.state, ReceiptState::Expired) => {
+            ("failed", now, Some(receipt), Some("decision_expired"))
         }
+        Ok(receipt) => ("accepted", now, Some(receipt), None),
         Err(failure)
             if failure.permanent
                 || job.attempt_count >= MAX_ATTEMPTS
-                || now >= job.created_at + DELIVERY_SECONDS =>
+                || now >= job.created_at + DECISION_LIFETIME_SECONDS =>
         {
             ("failed", now, None, Some(failure.code))
         }
@@ -288,8 +311,12 @@ async fn settle(
             Some(failure.code),
         ),
     };
-    let settled = db.prepare("UPDATE application_notification_outbox SET state=?3,next_attempt_at=?4,message_id=?5,last_error_code=?6,payload=CASE WHEN ?3='queued' THEN payload ELSE NULL END,lease_token=NULL,lease_until=NULL,updated_at=?7 WHERE application_id=?1 AND state='sending' AND lease_token=?2 RETURNING application_id")
-        .bind(&[id.into(), lease.into(), state.into(), timestamp(next), optional_string(message.as_deref()), optional_string(error), timestamp(now)])
+    let decision_id = receipt.as_ref().map(|receipt| receipt.decision_id.as_str());
+    let expires_at = receipt
+        .as_ref()
+        .map_or(JsValue::NULL, |receipt| timestamp(receipt.expires_at));
+    let settled = db.prepare("UPDATE application_notification_outbox SET state=?3,next_attempt_at=?4,decision_id=?5,decision_expires_at=?6,last_error_code=?7,payload=CASE WHEN ?3='queued' THEN payload ELSE NULL END,lease_token=NULL,lease_until=NULL,updated_at=?8 WHERE application_id=?1 AND state='sending' AND lease_token=?2 RETURNING application_id")
+        .bind(&[id.into(), lease.into(), state.into(), timestamp(next), optional_string(decision_id), expires_at, optional_string(error), timestamp(now)])
         .map_err(Failure::storage)?
         .first::<Candidate>(None)
         .await
@@ -297,63 +324,68 @@ async fn settle(
     if settled.is_some() {
         console_log!(
             "{}",
-            serde_json::json!({"event":"application_mail_settled","application_id":id,"state":state,"attempt":job.attempt_count,"message_id":message,"error_code":error})
+            serde_json::json!({"event":"application_decision_settled","application_id":id,"state":state,"attempt":job.attempt_count,"decision_id":decision_id,"error_code":error})
         );
     }
     Ok(())
 }
 
-fn make_message(
-    id: &str,
+fn make_decision<'a>(
+    id: &'a str,
     job: &Job,
-    origin: &str,
     to: String,
     submitted_at: &str,
-) -> MailResult<Message> {
-    let url = review_url(origin, id)?;
-    let plan = job
-        .plan_label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let label: String = plan.chars().take(32).collect();
-    // Delivery expiry bounds provider work; the authenticated review URL follows the application.
-    Ok(Message {
-        service: "subscribe",
-        sender: "subscribe",
-        to,
-        template: "notification",
-        locale: "zh-CN",
-        subject: format!("[Subscribe] 待审核：{label} · {id}"),
-        title: "新的订阅申请",
-        body: format!(
-            "申请编号：{id}\n套餐：{plan}\n时长：{} 天\n提交时间：{submitted_at}",
-            job.duration_days
-        ),
-        expires_at: job.created_at + DELIVERY_SECONDS,
-        action: Action {
-            label: "审核申请",
-            url: url.into(),
-        },
-    })
-}
-
-fn review_url(origin: &str, id: &str) -> MailResult<Url> {
-    let origin_error = || Failure::retry("ops_origin_invalid");
-    let mut url = Url::parse(origin).map_err(|_| origin_error())?;
-    if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
-        return Err(origin_error());
-    }
-    if id.is_empty()
-        || id.len() > 64
+) -> MailResult<Decision<'a>> {
+    if id.len() != 32
         || !id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
     {
         return Err(Failure::permanent("application_id_invalid"));
     }
-    url.set_path(&format!("/applications/{id}"));
-    Ok(url)
+    let plan = job
+        .plan_label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let label: String = plan
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(32)
+        .collect();
+    Ok(Decision {
+        service: "subscribe",
+        sender: "subscribe",
+        to,
+        locale: "zh-CN",
+        title: format!("[Subscribe] 待审核：{label} · {id}"),
+        body: format!(
+            "申请编号：{id}\n套餐：{plan}\n时长：{} 天\n提交时间：{submitted_at}",
+            job.duration_days
+        ),
+        expires_at: job.created_at + DECISION_LIFETIME_SECONDS,
+        choices: [
+            Choice {
+                value: "approve",
+                label: "批准并开通订阅",
+            },
+            Choice {
+                value: "deny",
+                label: "拒绝订阅申请",
+            },
+        ],
+        fields: [Field {
+            name: "note",
+            label: "拒绝说明（选填，申请人可见）",
+            kind: "textarea",
+            required: false,
+        }],
+        callback: Callback {
+            binding: "SUBSCRIBE_CALLBACK",
+            path: CALLBACK_PATH,
+        },
+        context: DecisionContext { request_id: id },
+    })
 }
 
 fn valid_receipt_id(id: &str) -> bool {
@@ -368,7 +400,7 @@ fn valid_receipt_id(id: &str) -> bool {
 }
 
 fn event_key(id: &str) -> String {
-    format!("subscribe:application:{id}:review")
+    format!("subscribe:application:{id}:decision")
 }
 
 fn retry_delay(attempt: i64) -> i64 {
@@ -478,7 +510,7 @@ impl MailCrypto {
 
 fn cipher_params(id: &str, nonce: &[u8]) -> MailResult<Object> {
     let params = Object::new();
-    let aad = format!("moesegfault.subscribe.application-mail.v1:{id}");
+    let aad = format!("moesegfault.subscribe.application-decision.v1:{id}");
     Reflect::set(&params, &"name".into(), &"AES-GCM".into()).map_err(Failure::crypto)?;
     Reflect::set(&params, &"iv".into(), &Uint8Array::from(nonce)).map_err(Failure::crypto)?;
     Reflect::set(
@@ -495,60 +527,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_uses_only_the_configured_https_origin_and_application_id() {
-        let url = review_url("https://ops.example", "request_AB-123").unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://ops.example/applications/request_AB-123"
-        );
-        for origin in [
-            "https://ops.example/path",
-            "https://u@ops.example",
-            "https://ops.example?x=1",
-            "http://ops.example",
-        ] {
-            assert!(review_url(origin, "id").is_err());
-        }
-        for id in ["../escape", "id#fragment", "id?query", "id%2Fchild"] {
-            assert!(review_url("https://ops.example", id).is_err());
-        }
-    }
-
-    #[test]
-    fn notification_contract_carries_review_navigation_without_a_bearer_credential() {
+    fn decision_is_scoped_to_the_application_and_private_callback() {
         let job = Job {
             plan_label: "Agents Go".into(),
             duration_days: 30,
             created_at: 1700100000,
+            submitted_at: 1700100000,
             attempt_count: 1,
             payload: None,
         };
-        let message = make_message(
-            "request-123",
+        let id = "request-0123456789abcdefghijk-lm";
+        let decision = make_decision(
+            id,
             &job,
-            "https://ops.example",
             "admin@example.com".into(),
             "2023-11-16T02:00:00.000Z",
         )
         .unwrap();
-        let value = serde_json::to_value(message).unwrap();
-        assert_eq!(value["template"], "notification");
+        let value = serde_json::to_value(decision).unwrap();
+        assert_eq!(value["service"], "subscribe");
         assert_eq!(value["sender"], "subscribe");
-        assert_eq!(
-            value["action"]["url"],
-            "https://ops.example/applications/request-123"
-        );
-        assert!(value["action"].get("expires_at").is_none());
+        assert_eq!(value["to"], "admin@example.com");
+        assert_eq!(value["callback"]["binding"], "SUBSCRIBE_CALLBACK");
+        assert_eq!(value["callback"]["path"], CALLBACK_PATH);
+        assert_eq!(value["context"]["request_id"], id);
+        assert_eq!(value["choices"][0]["value"], "approve");
+        assert_eq!(value["choices"][1]["value"], "deny");
+        assert_eq!(value["fields"][0]["name"], "note");
+        assert_eq!(value["fields"][0]["required"], false);
+        assert!(value.get("action").is_none());
         assert!(
             value["body"]
                 .as_str()
                 .unwrap()
                 .contains("2023-11-16T02:00:00.000Z")
         );
-        assert_eq!(value["expires_at"], 1700186400);
+        assert_eq!(value["expires_at"], 1700704800);
         assert_eq!(
-            event_key("request-123"),
-            "subscribe:application:request-123:review"
+            event_key(id),
+            format!("subscribe:application:{id}:decision")
         );
         assert_eq!(retry_delay(1), 30);
         assert_eq!(retry_delay(MAX_ATTEMPTS), 3600);

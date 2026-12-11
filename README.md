@@ -12,8 +12,8 @@ tokens and owns billing accounts, profiles, subscriptions, and activation grants
 | Subscribe portal / OIDC BFF | https://subscribe.moesegfault.dev | https://subscribe-staging.moesegfault.dev |
 | Account subscription section | https://account.moesegfault.dev/subscriptions | https://account-staging.moesegfault.dev/subscriptions |
 
-Staging also serves the [subscription application homepage](https://subscribe-staging.moesegfault.dev)
-and the dedicated [review portal](https://subscribe-ops-staging.moesegfault.dev/ops).
+Subscribe applications are reviewed through a private administrator email from
+Decisions. See the [application design](docs/subscription-applications.md).
 See the [staging deployment and acceptance record](docs/deployment/staging-subscription-applications.md).
 
 Production deployment is live and uses independent configuration,

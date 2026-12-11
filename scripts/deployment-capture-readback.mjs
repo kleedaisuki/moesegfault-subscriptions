@@ -40,11 +40,11 @@ function noncontradictory(value){
 }
 
 /** Verify environment-fixed Workers and return only sanitized flags plus immutable version IDs. */
-export async function verifyCaptureSettings({account,token,fetcher=fetch,target='staging',includeOps=false}){
+export async function verifyCaptureSettings({account,token,fetcher=fetch,target='staging'}){
   if(!/^[0-9a-f]{32}$/.test(account??'') || typeof token!=='string' || !token)throw new Error('Staging capture readback credentials unavailable.');
   if(!['staging','production'].includes(target))throw new Error('Capture realm unverified.');
   const results=[];
-  for(const service of (includeOps ? ['billing','subscribe','subscribe-ops'] : ['billing','subscribe'])){
+  for(const service of ['billing','subscribe']){
     const script=`moesegfault-${service}${target==='staging'?'-staging':''}`;
     const before=serving(await read(account,token,`scripts/${script}/deployments?per_page=1&page=1`,fetcher));
     const worker=await read(account,token,`workers/${script}`,fetcher);

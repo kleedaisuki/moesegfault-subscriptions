@@ -10,12 +10,14 @@ with Identity. Never publish this secret, tokens, callbacks, or session contents
 ## Browser API
 
 - `GET /auth/login?path=/`: authorization-code login with S256 PKCE, nonce, and
-  browser-bound server-side state. `path` may only be `/` or `/account`.
+  browser-bound server-side state. `path` accepts `/`, `/account` or a hosted
+  amail authorization path `/amail/authorize/{id}`.
   Optional `return_to` is an exact allowlisted HTTPS continuation or safe local
   path. Optional `locale` (`zh-CN`, `en`, `ja`) and `theme` (`light`, `dark`) survive
   authentication. External continuation is shown by the UI only after activation;
   it is never the OAuth callback or immediate post-authentication redirect.
   Bounded `app` and `plan` hints are preserved as local UI context, not authorization.
+  `/account` also preserves `view=activate` for direct activation-code entry.
 - `GET /auth/callback`: validates `state`, `iss`, browser cookie, ID-token nonce,
   both token kinds and subjects. State is consumed with one atomic D1
   `DELETE ... RETURNING`. Failed exchanges require a fresh login, not retries.
@@ -44,21 +46,13 @@ Content-Length. Browser authorization and user identity headers are discarded;
 customer routes send the stored server-side access token to Billing. Billing problem
 responses remain intact, including `x-moesegfault-correlation-id`.
 
-## Operator review
+## Application review
 
-The staging review Worker in `wrangler.subscribe.ops.jsonc` serves the same
-assets and binary on its own origin with `APP_ROLE=ops`, an independent Identity
-client and an independent sessions database. The browser requests
-`GET /api/ops/applications` or `GET /api/ops/applications/{id}` for review details
-and posts `approve` or `decline` to that fixed application path. A review deep link
-`/applications/{id}` survives top-level OIDC login; `/ops` opens the queue.
-
-The operator portal forces `prompt=login`, verifies passkey user verification and
-freshness from the signed nonce-bound ID token, and caps the session at the earlier
-verified credential expiration or five minutes after authentication. Only the server
-stores and forwards the ID token proof to Billing's operator routes. Billing
-independently checks the dedicated audience and operator roster. Operator pages
-disallow framing and expose only review actions through their Billing proxy.
+Billing opens a Decisions request for a submitted application. The administrator
+uses the application-specific link delivered to the configured mailbox; Decisions
+records the response and sends the result to Billing. Subscribe displays the
+applicant's resulting status through the same account-owned application API.
+Subscribe's browser sessions and proxy handle customer operations only.
 
 ## Session lifecycle and compatibility
 
@@ -84,6 +78,9 @@ asset binding's cache policy for efficient delivery of hashed bundles.
 Native unit tests cover redirect rejection, exact external allowlists, duplicate
 callback parameters, bounded idempotency keys, exact Origin/session-bound CSRF,
 and credential-bounded session expiry.
+After building the Worker, run `node scripts/tests/subscribe-worker-runtime.mjs`
+from the repository root to exercise the compiled BFF with local D1 and a Billing
+fixture in both enabled and paused application modes.
 Workers runtime/staging tests must additionally cover WebCrypto signing, D1 atomic
 callback replay, session cookies, CSRF and the full Identity-to-Billing chain.
 

@@ -149,7 +149,7 @@ paths:
         '401': {$ref: '#/components/responses/Problem'}
     post:
       operationId: submitSubscriptionApplication
-      description: Applies for the current plan terms and durably queues an administrator notification. It does not apply entitlement.
+      description: Applies for the current plan terms and queues a private Decisions review for the administrator by email. Entitlements are granted after approval and are visible on the application and the account.
       parameters:
         - $ref: '#/components/parameters/ApplicationIntent'
       requestBody:
@@ -187,80 +187,10 @@ paths:
         '401': {$ref: '#/components/responses/Problem'}
         '404': {$ref: '#/components/responses/Problem'}
         '409': {$ref: '#/components/responses/Problem'}
-  /v1/ops/applications:
-    parameters:
-      - $ref: '#/components/parameters/OpsAssurance'
-    get:
-      operationId: listReviewApplications
-      security: [{subscribeOpsAccessToken: []}]
-      responses:
-        '200': {$ref: '#/components/responses/OpsApplications'}
-        '401': {$ref: '#/components/responses/Problem'}
-        '403': {$ref: '#/components/responses/Problem'}
-  /v1/ops/applications/{applicationId}:
-    parameters:
-      - $ref: '#/components/parameters/ApplicationId'
-      - $ref: '#/components/parameters/OpsAssurance'
-    get:
-      operationId: getReviewApplication
-      security: [{subscribeOpsAccessToken: []}]
-      responses:
-        '200': {$ref: '#/components/responses/OpsApplication'}
-        '401': {$ref: '#/components/responses/Problem'}
-        '403': {$ref: '#/components/responses/Problem'}
-        '404': {$ref: '#/components/responses/Problem'}
-  /v1/ops/applications/{applicationId}/approve:
-    parameters:
-      - $ref: '#/components/parameters/ApplicationId'
-      - $ref: '#/components/parameters/OpsAssurance'
-    post:
-      operationId: approveSubscriptionApplication
-      description: Commits the grant and approval together and returns the same committed grant on repeated approval.
-      security: [{subscribeOpsAccessToken: []}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [expected_version]
-              additionalProperties: false
-              properties:
-                expected_version: {type: string}
-      responses:
-        '200': {$ref: '#/components/responses/OpsApplication'}
-        '401': {$ref: '#/components/responses/Problem'}
-        '403': {$ref: '#/components/responses/Problem'}
-        '404': {$ref: '#/components/responses/Problem'}
-        '409': {$ref: '#/components/responses/Problem'}
-  /v1/ops/applications/{applicationId}/decline:
-    parameters:
-      - $ref: '#/components/parameters/ApplicationId'
-      - $ref: '#/components/parameters/OpsAssurance'
-    post:
-      operationId: declineSubscriptionApplication
-      security: [{subscribeOpsAccessToken: []}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [reason]
-              additionalProperties: false
-              properties:
-                reason: {type: string}
-      responses:
-        '200': {$ref: '#/components/responses/OpsApplication'}
-        '401': {$ref: '#/components/responses/Problem'}
-        '403': {$ref: '#/components/responses/Problem'}
-        '404': {$ref: '#/components/responses/Problem'}
-        '409': {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
     identityAccessToken: {type: http, scheme: bearer, bearerFormat: JWT}
     administratorKey: {type: http, scheme: bearer, description: Separate secret; OAuth user tokens never authorize issuance}
-    subscribeOpsAccessToken: {type: http, scheme: bearer, bearerFormat: JWT, description: Exact Ops client audience and an active environment-specific reviewer role}
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -277,12 +207,6 @@ components:
       in: path
       required: true
       schema: {type: string, pattern: '^[A-Za-z0-9_-]{32}$'}
-    OpsAssurance:
-      name: X-Subscribe-Ops-Assurance
-      in: header
-      required: true
-      description: Signed Identity ID token for the same Ops principal, with fresh passkey user verification. Forwarded by the Ops BFF only.
-      schema: {type: string}
   responses:
     Application:
       description: Application and its committed grant when approved
@@ -302,24 +226,6 @@ components:
             required: [applications]
             properties:
               applications: {type: array, items: {$ref: '#/components/schemas/Application'}}
-    OpsApplication:
-      description: Application, review context, and committed grant where applicable
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [application]
-            properties:
-              application: {$ref: '#/components/schemas/OpsApplication'}
-    OpsApplications:
-      description: Applications visible to an authenticated subscription reviewer
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [applications]
-            properties:
-              applications: {type: array, items: {$ref: '#/components/schemas/OpsApplication'}}
     Problem:
       description: Stable RFC 9457 problem with correlation header
       headers:
@@ -351,29 +257,6 @@ components:
         reason: {type: [string, 'null']}
         grant:
           anyOf: [{$ref: '#/components/schemas/Subscription'}, {type: 'null'}]
-    OpsApplication:
-      allOf:
-        - $ref: '#/components/schemas/Application'
-        - type: object
-          required: [account_id]
-          properties:
-            account_id: {type: string}
-            notification:
-              type: object
-              properties:
-                state: {type: string, enum: [queued, sending, accepted, failed]}
-                attempt_count: {type: integer}
-                message_id: {type: [string, 'null']}
-                last_error_code: {type: [string, 'null']}
-            review:
-              type: object
-              properties:
-                expected_version: {type: string}
-                current_plan_id: {type: [string, 'null']}
-                current_period_start: {type: [integer, 'null']}
-                current_period_end: {type: [integer, 'null']}
-                proposed_period_end: {type: [integer, 'null']}
-                conflict: {type: [string, 'null']}
     LocalizedText:
       type: object
       required: [zh-CN, en, ja]

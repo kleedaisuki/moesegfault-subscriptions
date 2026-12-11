@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const temp = path.join(root, ".temp");
-const billing = path.join(root, "crates/billing/build");
+const billing = path.join(root, "crates/billing");
 await mkdir(temp, { recursive: true });
 const scratch = await mkdtemp(path.join(temp, "application-approval-"));
 process.env.TMPDIR = scratch;
@@ -17,7 +17,6 @@ const { Miniflare, convertV4MiniflareOptions } = await import("miniflare");
 const { unstable_splitSqlQuery } = createRequire(import.meta.url)("wrangler");
 const issuer = "https://identity.example.test";
 const customerClient = "subscribe-test";
-const opsClient = "subscribe-ops-test";
 const catalog = JSON.parse(await readFile(path.join(root, "infra/plans.staging.json"), "utf8"));
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const key = { ...publicKey.export({ format: "jwk" }), alg: "RS256", kid: "application-fixture", use: "sig" };
@@ -25,40 +24,38 @@ const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url")
 const digest = value => createHash("sha256").update(value).digest("base64url");
 const now = () => Math.floor(Date.now() / 1000);
 
-function token(subject, audience, use = "access", acr = "urn:moesegfault:acr:passkey-uv") {
+function token(subject, audience) {
   const iat = now();
-  const claims = { iss: issuer, sub: subject, aud: audience, iat, exp: iat + 120, token_use: use };
-  Object.assign(claims, use === "access" ? { client_id: audience, scope: "openid" } : {
-    nonce: "fixture-browser-transaction-nonce", auth_time: iat, acr,
-  });
+  const claims = { iss: issuer, sub: subject, aud: audience, iat, exp: iat + 120, token_use: "access", client_id: audience, scope: "openid" };
   const encoded = `${encode({ alg: "RS256", typ: "JWT", kid: key.kid })}.${encode(claims)}`;
   return `${encoded}.${sign("RSA-SHA256", Buffer.from(encoded), privateKey).toString("base64url")}`;
 }
 
 const sent = new Map();
+const decisionId = randomUUID();
+const callbackPath = "/v1/subscription-application-decisions";
 const mf = new Miniflare(convertV4MiniflareOptions({
   persist: scratch,
   cf: false,
   workers: [
     {
       name: "billing", modulesRoot: billing, modules: [
-        { type: "ESModule", path: path.join(billing, "index.js") },
-        { type: "CompiledWasm", path: path.join(billing, "index_bg.wasm") },
+        { type: "ESModule", path: path.join(billing, "entry.mjs") },
+        { type: "ESModule", path: path.join(billing, "build/worker/shim.mjs") },
+        { type: "ESModule", path: path.join(billing, "build/index.js") },
+        { type: "CompiledWasm", path: path.join(billing, "build/index_bg.wasm") },
       ],
       compatibilityDate: "2026-09-15", d1Databases: { BILLING_DB: "billing" }, outboundService: "identity",
       bindings: {
         IDENTITY_ISSUER: issuer,
         BILLING_AUDIENCES: JSON.stringify([customerClient]),
         SUBSCRIBE_CLIENT_ID: customerClient,
-        OPS_CLIENT_ID: opsClient,
-        OPS_OPERATOR_SUBJECTS: '["fixture-operator"]',
         PLAN_REGISTRY_JSON: JSON.stringify(catalog),
         REQUESTABLE_PLAN_IDS: '["agents-go","agents-plus"]',
         ADMIN_EMAIL: "reviewer@example.invalid",
-        OPS_APP_ORIGIN: "https://subscribe-ops.example.test",
         APPLICATION_MAIL_OUTBOX_KEY: Buffer.alloc(32, 7).toString("base64url"),
       },
-      serviceBindings: { NOTIFICATIONS: { name: "notifications", entrypoint: "NotificationsApi" } },
+      serviceBindings: { DECISIONS: { name: "decisions", entrypoint: "DecisionsApi" } },
     },
     {
       name: "identity", modules: true, compatibilityDate: "2026-09-15",
@@ -70,19 +67,19 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       } };`,
     },
     {
-      name: "notifications", modules: true, compatibilityDate: "2026-09-15",
-      serviceBindings: { CAPTURE: async request => {
-        assert.equal(new URL(request.url).pathname, "/v1/messages");
+      name: "decisions", modules: true, compatibilityDate: "2026-09-15",
+      serviceBindings: { SUBSCRIBE_CALLBACK: { name: "billing", entrypoint: "SubscriptionDecisions" }, CAPTURE: async request => {
+        assert.equal(new URL(request.url).pathname, "/v1/decisions");
         const intent = request.headers.get("Idempotency-Key");
         const payload = await request.json();
         const prior = sent.get(intent);
         if (prior) assert.deepEqual(payload, prior);
         sent.set(intent, payload);
-        return Response.json({ message_id: "8c52fe07-b756-4be7-9e35-f72e0e098b96", state: "queued" }, { status: 202 });
+        return Response.json({ decision_id: decisionId, state: "pending", url: "https://decisions.example.test/d/fixture", expires_at: payload.expires_at ?? now() + 604800 }, { status: 202 });
       } },
       script: `import { WorkerEntrypoint } from 'cloudflare:workers';
-        export class NotificationsApi extends WorkerEntrypoint { fetch(req) {return this.env.CAPTURE.fetch(req);} }
-        export default { fetch() { return new Response(null,{status:404}); } };`,
+        export class DecisionsApi extends WorkerEntrypoint { fetch(req) {return this.env.CAPTURE.fetch(req);} }
+        export default { fetch(req, env) { return env.SUBSCRIBE_CALLBACK.fetch(req); } };`,
     },
   ],
 }));
@@ -90,9 +87,6 @@ const mf = new Miniflare(convertV4MiniflareOptions({
 const bearer = jwt => ({ Authorization: `Bearer ${jwt}` });
 const customer = bearer(token("fixture-customer", customerClient));
 const stranger = bearer(token("fixture-stranger", customerClient));
-const operator = bearer(token("fixture-operator", opsClient));
-const assurance = token("fixture-operator", opsClient, "id");
-const ops = { ...operator, "X-Subscribe-Ops-Assurance": assurance };
 
 async function call(route, { method = "GET", headers = {}, body } = {}, expected = 200) {
   const response = await mf.dispatchFetch(`https://billing.test${route}`, {
@@ -121,20 +115,41 @@ try {
   assert.deepEqual((await call("/v1/me", { headers: customer })).subscriptions, []);
   assert.equal((await call(`/v1/applications/${application.id}`, { headers: stranger }, 404)).error_code, "application_not_found");
 
-  const review = `/v1/ops/applications/${application.id}`;
-  await call(review, { headers: { ...customer, "X-Subscribe-Ops-Assurance": assurance } }, 401);
-  assert.equal((await call(review, { headers: operator }, 403)).error_code, "operator_assurance_required");
-  assert.equal((await call(review, { headers: { ...bearer(token("outsider", opsClient)), "X-Subscribe-Ops-Assurance": assurance } }, 403)).error_code, "operator_required");
-  const queued = await call("/v1/ops/applications", { headers: ops });
-  assert.equal(queued.applications[0].id, application.id);
-  const { expected_version } = (await call(review, { headers: ops })).application.review;
-  const approve = { method: "POST", headers: ops, body: { expected_version } };
-  const approvals = await Promise.all([call(`${review}/approve`, approve), call(`${review}/approve`, approve)]);
-  assert.deepEqual(approvals[0].application.grant, approvals[1].application.grant);
-  const grant = approvals[0].application.grant;
+  for (let attempt = 0; attempt < 40; ++attempt) {
+    const receipt = await db.prepare("SELECT decision_id FROM application_notification_outbox WHERE application_id=?").bind(application.id).first();
+    if (receipt?.decision_id === decisionId) break;
+    if (attempt === 39) assert.fail("Decisions handoff receipt did not commit");
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(sent.size, 1);
+  const message = [...sent.values()][0];
+  assert.equal(message.to, "reviewer@example.invalid");
+  assert.equal(message.service, "subscribe");
+  assert.deepEqual(message.callback, { binding: "SUBSCRIBE_CALLBACK", path: callbackPath });
+  assert.deepEqual(message.context, { request_id: application.id });
+
+  const event = {
+    event_id: randomUUID(), decision_id: decisionId, service: "subscribe", type: "decision.submitted",
+    submitted_at: now(), response: { choice: "approve", fields: {} }, context: message.context,
+  };
+  const headers = { "Idempotency-Key": event.event_id, "X-Moesegfault-Event-Id": event.event_id,
+    "X-Moesegfault-Correlation-Id": decisionId, "Content-Type": "application/json" };
+  await call(callbackPath, { method: "POST", headers: { ...headers, __SUBSCRIPTION_DECISIONS_CALLBACK: "1" }, body: event }, 404);
+  await call("/v1/ops/applications", { headers: customer }, 404);
+  const decisions = await mf.getWorker("decisions");
+  const invoke = async payload => decisions.fetch(`https://callback.internal${callbackPath}`, {
+    method: "POST", headers: { ...headers, "X-Moesegfault-Correlation-Id": payload.decision_id }, body: JSON.stringify(payload),
+  });
+  const mismatch = await invoke({ ...event, decision_id: randomUUID() });
+  assert.equal(mismatch.ok, false);
+  assert.deepEqual((await call("/v1/me", { headers: customer })).subscriptions, []);
+  const approvals = await Promise.all([invoke(event), invoke(event)]);
+  for (const response of approvals) assert.ok(response.ok, `Private callback failed (${response.status}): ${await response.text()}`);
+  const approved = (await call(`/v1/applications/${application.id}`, { headers: customer })).application;
+  const grant = approved.grant;
   assert.equal(grant.current_period_end - grant.current_period_start, 30 * 86400);
   assert.equal(grant.activation_source, "activation_code");
-  assert.equal((await call(`/v1/applications/${application.id}`, { headers: customer })).application.status, "approved");
+  assert.equal(approved.status, "approved");
 
   const code = "ordinary-legacy-activation-code-1";
   const time = now();
@@ -145,12 +160,8 @@ try {
   assert.equal(legacyResult.subscription.current_period_start, grant.current_period_start);
   assert.equal(legacyResult.subscription.current_period_end, grant.current_period_end + 86400);
   assert.equal((await call("/v1/activations", legacy)).replayed, true);
-  assert.deepEqual((await call(review, { headers: ops })).application.grant, grant);
-
-  for (let attempt = 0; attempt < 20 && !sent.size; ++attempt) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(sent.size, 1);
-  assert.equal(sent.get(`subscribe:application:${application.id}:review`).action.url, `https://subscribe-ops.example.test/applications/${application.id}`);
-  console.log("PASS: signed customer application → authenticated Ops review → one committed v1 grant; Notifications link and legacy renewal compatible.");
+  assert.deepEqual((await call(`/v1/applications/${application.id}`, { headers: customer })).application.grant, grant);
+  console.log("PASS: customer application → Decisions invite → private callback → one committed v1 grant; legacy renewal compatible.");
 } finally {
   await mf.dispose();
 }

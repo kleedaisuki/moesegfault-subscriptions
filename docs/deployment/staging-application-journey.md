@@ -1,92 +1,75 @@
 # Staging application browser journey
 
-Use this acceptance driver after [staging deployment](staging-subscription-applications.md).
-It uses real staging Login/Identity OIDC, a Chromium virtual WebAuthn authenticator
-for each test identity, the public Subscribe and Ops UIs, and the actual Billing
-readback. It never routes or mocks an HTTP request. Use only newly owned staging
-fixtures; never import credentials belonging to an existing user.
+Use this acceptance driver after enabling [staging deployment](staging-subscription-applications.md).
+It uses the hosted Subscribe, OIDC, Billing, and Decisions services. A Chromium
+virtual WebAuthn authenticator signs in the staging applicant. The configured
+administrator inbox supplies the actual Decisions button; the reviewer uses that
+button from a separate signed-out browser context. The driver uses neither a
+reviewer account nor a generated review URL.
 
-## Prepare test principals
+## Prepare a staging applicant
 
-The driver needs Python 3.11+ with Playwright and either Chromium on `PATH` or
-`PLAYWRIGHT_CHROMIUM_EXECUTABLE`. Install test dependencies beneath the checkout:
+The driver needs Python 3.11+ with Playwright, plus Chromium on `PATH` or
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE`.
 
 ```bash
 uv venv .temp/staging-applications-venv
 uv pip install --python .temp/staging-applications-venv/bin/python playwright==1.56.0
 python=.temp/staging-applications-venv/bin/python
 driver=scripts/tests/staging-application-journey.py
+private=.temp/staging-application-decisions/private
 ```
 
-If the new Ops custom hostname's negative resolver cache is still live, verify
-the public DNS answer and HTTPS service first. `SUBSCRIPTIONS_E2E_OPS_EDGE_IPV4`
-can pin that published address in Chromium for the one staging hostname while
-keeping the genuine hostname, certificate verification and remote Worker.
+Set `applicant.email` in the owner-only private directory for real registration and
+run `$python "$driver" enroll applicant`. After the driver requests the challenge,
+save the controlled mailbox's exact eight-digit code to `applicant.verification-code`.
+The driver removes the code after verification and saves its isolated passkey there.
 
-For real registration, place a separately owned mailbox address in each of
-`applicant.email` and `reviewer.email` within `.temp/staging-applications/private`
-using owner-only permissions. Run `$python "$driver" enroll applicant` and
-`$python "$driver" enroll reviewer` in separate terminals. After each announces
-its challenge, the mailbox owner can save that exact new email's eight-digit
-proof to the matching `<role>.verification-code` under the same directory.
-The driver removes the proof after verification. Both newly created credentials
-are isolated, synthetic, and persisted in mode-0600 files; save them only in
-this ignored private directory.
+For an authorized application-only fixture, run `$python "$driver" prepare-fixtures`.
+This generates a resident ES256 Chromium passkey and local provisioning and
+suspension SQL for one synthetic applicant. Applying provisioning SQL to
+`moesegfault-identity-staging` creates a synthetic account, public authenticator,
+and audit trail. The hosted login still requires a genuine passkey assertion and
+OIDC exchange. Record this as fixture provisioning; actual mailbox enrollment is
+the test above. The existing `--private-dir` option supports separate runs. Use
+a fresh test applicant or a plan for which the fixture has no active grant.
 
-When registration mail proof requires unavailable human input, use an explicitly
-authorized application-only fixture instead. `$python "$driver" prepare-fixtures`
-generates two genuine resident ES256 Chromium credentials for the deployed
-**staging** Login relying party, plus local SQL artifacts for operator review.
-The provisioning file exclusively inserts two new private principals, usernames,
-public passkeys, and audit records. It creates no email identifiers, signed
-Identity sessions, or verification facts. An operator applies the reviewed SQL
-to **`moesegfault-identity-staging` only** after checking the exact D1 identity.
-Record this as administratively provisioned fixtures, not completed registration
-or OTP verification. The subsequent passkey challenge, assertion, signed OAuth
-flow, and reviewer authorization are still exercised against the hosted Identity.
-
-Once the Ops callback works, use `$python "$driver" reviewer-subject`. Provision
-only the returned pairwise Ops subject from the private `reviewer.subject.json`
-into the agreed staging operator roster. Keep the existing roles intact. These
-virtual authenticators are test credentials, not a way to enroll ordinary operators.
-
-## Submit, receive, approve
+## Submit, open the received email, and approve
 
 ```bash
 $python "$driver" run --plan agents-go
 ```
 
-After `application.submitted.json` appears, locate the exact newly received review
-mail in the configured administrator inbox using sender and application ID.
-Save only its actual HTTPS link to `application.review-link` (owner-only). The
-driver verifies the exact staging origin and request path, opens that URL, checks
-anonymous read protection and the unchanged pending state, then signs in through
-the reviewer passkey and clicks the live approval action. It checks an identical
-approval replay and the applicant's exact committed grant, plus old code entry
-access through `/#activate`. `application.result.json` records those outcomes.
+Once `application.submitted.json` appears, match its application ID with the
+newly received email in the administrator inbox. Extract the **actual HTML MIME
+part** of that received message into `$private/application.review-email.html`.
+Write a temporary file in the same private directory and rename it into place.
+This is the actual inbox-receipt evidence: a Decisions API link, status lookup,
+or provider `sent` event proves a different milestone.
 
-When resuming a privately recorded pending application, add `--resume` rather
-than sending a replacement request. If the configured inbox is unavailable, an
-operator may read the matching Billing `application_notification_outbox` row and
-Notifications provider state using authorized staging access. Save a private
-`application.provider-sent.json` containing `application_id` and `state: "sent"`,
-and run with `--verified-provider-only` (add `--resume` if the request was already
-created). This proves native provider acceptance and a real deterministic review
-URL round trip, **not** inbox placement or opening a received link. Record that
-distinction in release evidence; the driver does not claim delivery for this mode.
+The driver clicks the real **查看并回复** button and checks that the open form
+identifies the same request as the applicant. It selects approval and verifies
+the Billing application remains pending until **确认并提交**. After submitting,
+it checks one matching active grant, clicks the original email button again in
+a fresh context, observes the completed Decisions page, confirms the grant
+remains the same, and opens `/#activate`. The output is
+`$private/application.result.json`. To verify the original button again for a
+completed application, run `$python "$driver" verify-review-email <received-html-part>`.
 
-For an Agents plan, run `$python "$driver" verify-agents --tier go` after grant
-approval. This signs the same applicant in to the real Agents dashboard, checks
-its entitlement, then follows **Manage subscription** and the exact registered
-return link to verify the account and committed tier remain the same.
+Use `run --resume` for a privately recorded request that remains pending, so the
+same email and application can be used after timeouts. For an Agents plan, run
+`$python "$driver" verify-agents --tier go` after approval. This verifies the actual
+Agents dashboard recognizes the grant, then exercises the exact registered
+Manage subscription and return path for the same account.
 
-After approved acceptance, remove only the temporary reviewer subject from the
-staging roster. For administratively provisioned fixtures, the generated suspension
-SQL identifies the two exact test principal IDs and usernames, records an audit
-event, and suspends the two fixtures without removing audit history. Never put
-the private workspace contents into source, CI artifacts, screenshots, or reports.
+After acceptance, suspend the synthetic applicant with the generated SQL in
+staging Identity D1. Keep test credentials and received MIME, including the
+capability URL, in the owner-only directory and out of logs, artifacts and
+screenshots. An operator can report timestamps and approved/granted state from
+the result file without publishing capability data.
 
-## Hosted acceptance, 2026-12-11
+## Historical Ops acceptance — 2026-12-11
+
 
 The staged Workers serving the application feature were delivered from `5373325`.
 The original deploy job uploaded the Workers and ran the older smoke successfully;
@@ -137,5 +120,4 @@ staging reviewer passkey, and returned to the same link. The live review API
 returned the original application ID, `agents-go`, `approved`, and its committed
 grant; the review UI rendered Approved. The follow-up made no new business
 decision and its temporary reviewer role was removed and the fixture suspended
-again. Reproduce this with `verify-review-email <received-html-part>` in the
-browser driver, after preparing the same reader and approved-application receipt.
+again.

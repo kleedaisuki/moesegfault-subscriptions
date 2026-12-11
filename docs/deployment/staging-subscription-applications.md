@@ -1,57 +1,52 @@
 # Staging subscription applications
 
-This delivery adds the customer application home, the dedicated Ops approval host,
-and the Notifications binding to staging. The existing production configs and
-approval-client roster remain isolated. Existing mailed codes and legacy
-redemption endpoints continue to use their existing paths and persistence.
+Subscribe is the customer application entry point. Billing saves the request
+and registers a private email Decision. Decisions queues the email through
+Notifications, renders its single-request form, and delivers the response through
+the private Billing entrypoint. The existing activation code entry and APIs
+remain available in both application deployment modes.
 
 | Resource | Staging identity |
 | --- | --- |
-| Customer | `subscribe-staging.moesegfault.dev`; `subscribe-staging` OIDC client |
-| Ops | `subscribe-ops-staging.moesegfault.dev`; `subscribe-ops-staging` OIDC client; independent Ops Worker and session D1 |
-| Billing | Existing staging Worker and D1; `NOTIFICATIONS` binds the staging `NotificationsApi` named entrypoint |
+| Customer | `subscribe-staging.moesegfault.dev`; existing `subscribe-staging` OIDC client |
+| Billing | Existing staging Worker and D1; `DECISIONS` binds staging `DecisionsApi` |
+| Decisions | `decisions-staging.moesegfault.dev`; registry for `subscribe` binds `SUBSCRIBE_CALLBACK` to Billing's named `SubscriptionDecisions` entrypoint |
+| Notifications | Existing staging Notifications service; Decisions sends as `subscribe` |
 
 ## Provision and deploy
 
-1. Register only the public keys and exact callback in the [Ops manifest](../../infra/subscribe-ops-staging-client.json).
-   This repository owns the app-specific [audited staging overlay](../../infra/identity-staging), generated with
-   the Identity OAuth migration renderer. The separate Wrangler file addresses the
-   staging Identity D1 only; it is for `d1 migrations list/apply`, not a Worker
-   deployment. Verify the migration is the only pending file and read back the
-   client registration using the fixed client ID. Its private key belongs only to
-   the Ops BFF `CLIENT_PRIVATE_KEY_JWK` secret, passed on stdin.
-2. Billing uses the existing `ADMIN_EMAIL`. Provision a create-only, base64url
-   32-byte `APPLICATION_MAIL_OUTBOX_KEY` and a JSON `OPS_OPERATOR_SUBJECTS` secret
-   in staging Billing. The list contains only separately approved pairwise Ops
-   subjects; the ID is visible to the holder via their authenticated Ops session
-   after a verified passkey login. Use the existing staging roster as the source
-   for later changes and retain existing approved reviewers. An empty list
-   initializes an inert review role; it grants no review rights. Retain the mail
-   key until queued encrypted snapshots have settled. Never copy credentials
-   from one environment to the other.
-3. Use a candidate branch and `gh workflow run ci.yml --ref <candidate> -f delivery=staging-only`.
-   Staging release preflights the required binding names, applies additive
-   migrations, then deploys Billing, Ops, and the customer BFF in that order. Ops
-   and Subscribe share the immutable Wasm/frontend artifact. The deployment smoke
-   covers the applicant and review boundaries in addition to prior checks.
+1. Preserve the existing Billing `ADMIN_EMAIL`, `BILLING_ADMIN_KEY` and
+   `APPLICATION_MAIL_OUTBOX_KEY`, and the customer BFF's `CLIENT_PRIVATE_KEY_JWK`.
+   Billing's legacy Notifications and email bindings remain in place.
+2. On initial rollout, publish the Billing callback before binding it in Decisions:
+   `gh workflow run ci.yml --ref <candidate> -f delivery=staging-only -f staging_application_mode=paused`.
+   The workflow preflights secret names, applies additive migrations, then
+   releases Billing and Subscribe. Paused keeps the legacy homepage and closes
+   customer intake; callbacks and existing application history remain available.
+3. Register `subscribe` in staging Decisions with binding `SUBSCRIBE_CALLBACK`
+   and exact path `/v1/subscription-application-decisions`. Confirm the staging
+   service binding targets the `SubscriptionDecisions` named Billing entrypoint.
+   Notifications authorizes sender `subscribe` for the producing service.
+   The browser uses only the Decisions invitation in the configured mailbox.
+4. Re-run staging delivery with `staging_application_mode=enabled`. The workflow
+   verifies immutable artifacts, capture metadata, public health, the private
+   callback boundary and legacy API authorization.
 
 ## Verify and roll back
 
-In an authorized staging browser, apply as a known test customer, inspect the
-actual email in the configured administrator inbox, and open the review link as
-a different approved passkey reviewer. Verify that pending means no grant, and
-approval produces the same subscription in both the customer's status and Billing
-`/v1/me`. Repeat the request/approval to check the original receipt and period.
-Distinguish Billing outbox handoff, Notifications provider acceptance, and actual
-inbox receipt in the deployment record.
+Use the [staging browser journey](staging-application-journey.md) to submit,
+retrieve the exact administrator email, click its actual button, and verify
+pending before confirmation and the matching entitlement after approval. A healthy
+Decisions worker, a queued invitation, provider acceptance, and the received
+message are separate milestones. Record which were observed.
 
-To pause new applications, set Billing `APPLICATION_SUBMISSIONS_ENABLED=false` in
-the staging binding config while keeping the route variables and Ops deployment.
-Set Subscribe `APPLICATIONS_ENABLED=false` to restore the previous homepage. The
-queue, existing application history, and legacy activation remain available; keep
-the new runtime through settlement of already-created applications and mail events.
+To pause new applications, use `staging_application_mode=paused` with the accepted
+implementation. It preserves current application history, both legacy activation
+entry points, and already-issued Decisions links. Keep the private bindings
+available while existing requests settle.
 
-## Accepted staging release — 2026-12-11 Asia/Singapore
+## Historical Ops release — 2026-12-11 Asia/Singapore
+
 
 [Staging run 48784136396](https://github.com/kleedaisuki/moesegfault-subscriptions/actions/runs/48784136396)
 passed packaging, version/capture readback and public smoke at 20:39 Singapore
@@ -83,10 +78,9 @@ runtime separately redeemed an old code against the same subscription and preser
 its immutable receipts. Synthetic passkeys cover actual hosted login, not actual
 staging account registration or inbox verification. The two test principals were
 suspended and the temporary reviewer was removed from the staging roster. Evidence
-excludes test credentials and principal identifiers. See the
-[browser driver](staging-application-journey.md) for the two-person acceptance path.
+excludes test credentials and principal identifiers. See the [earlier browser journey](staging-application-journey.md#historical-ops-acceptance--2026-12-11).
 
 A read-only follow-up at 21:58 Singapore time clicked the review button from the
 actual received HTML part. Passkey sign-in returned to the original request, and
 both the live UI and API showed the same already-approved Agents Go application.
-See the [email-button acceptance](staging-application-journey.md#hosted-acceptance-2026-12-11).
+See the [email-button acceptance](staging-application-journey.md#historical-ops-acceptance--2026-12-11).

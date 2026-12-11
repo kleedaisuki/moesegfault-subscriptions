@@ -17,8 +17,14 @@ on:
         description: Successful staging run whose verified artifact is promoted without rebuilding
         required: false
         type: string
+      staging_application_mode:
+        description: Staging application intake (paused keeps the legacy homepage while Decisions is wired)
+        required: false
+        type: choice
+        default: enabled
+        options: [enabled, paused]
       production_application_mode:
-        description: Production application intake (paused keeps the legacy homepage while Ops is verified)
+        description: Production application intake (paused keeps the legacy homepage while Decisions is wired)
         required: false
         type: choice
         default: enabled
@@ -119,12 +125,15 @@ jobs:
         with: {name: 'workers-${{ github.sha }}', path: crates}
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with: {name: 'frontend-${{ github.sha }}', path: apps/subscribe/dist}
-      - run: node scripts/tests/application-approval-runtime.mjs && node scripts/tests/application-notifications-runtime.mjs
-      - run: npm run package:billing && npm run package:subscribe && npm run package:subscribe:ops
+      - run: |
+          node scripts/tests/application-approval-runtime.mjs
+          node scripts/tests/application-notifications-runtime.mjs
+          node scripts/tests/subscribe-worker-runtime.mjs
+      - run: npm run package:billing && npm run package:subscribe
       - name: Pack verified outputs, never credentials
         run: |
           mkdir -p .temp/release
-          tar -czf .temp/release/staging.tar.gz crates/billing/build crates/subscribe/build apps/subscribe/dist
+          tar -czf .temp/release/staging.tar.gz crates/billing/entry.mjs crates/billing/build crates/subscribe/build apps/subscribe/dist
           (cd .temp/release && sha256sum staging.tar.gz > staging.tar.gz.sha256)
           printf '%s\n' '${{ github.sha }}' > .temp/release/source-revision.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -157,10 +166,12 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           AMAIL_SERVICE_KEY: ${{ secrets.AMAIL_SERVICE_KEY }}
+          STAGING_APPLICATION_MODE: ${{ inputs.staging_application_mode || 'enabled' }}
         run: |
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Configure cloudflare-staging CLOUDFLARE_API_TOKEN'; exit 1; }
           (cd .temp/release && sha256sum -c staging.tar.gz.sha256)
           test "$(cat .temp/release/source-revision.txt)" = '${{ github.sha }}'
+          tar -tzf .temp/release/staging.tar.gz | grep -Fx 'crates/billing/entry.mjs' >/dev/null
           tar -xzf .temp/release/staging.tar.gz
           node scripts/deployment-amail-secret.mjs
           npm run deploy:staging
@@ -212,6 +223,12 @@ jobs:
           path: .temp/release
           run-id: ${{ inputs.artifact_run_id }}
           github-token: ${{ github.token }}
+      - name: Verify the accepted artifact before any production changes
+        run: |
+          (cd .temp/release && sha256sum -c staging.tar.gz.sha256)
+          test "$(cat .temp/release/source-revision.txt)" = '${{ steps.accepted.outputs.source_sha }}'
+          tar -tzf .temp/release/staging.tar.gz | grep -Fx 'crates/billing/entry.mjs' >/dev/null
+          tar -xzf .temp/release/staging.tar.gz
       - name: Provision independent production amail service capability
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -227,7 +244,4 @@ jobs:
           PRODUCTION_APPLICATION_MODE: ${{ inputs.production_application_mode || 'enabled' }}
         run: |
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Production deployment credentials are unavailable'; exit 1; }
-          (cd .temp/release && sha256sum -c staging.tar.gz.sha256)
-          test "$(cat .temp/release/source-revision.txt)" = '${{ steps.accepted.outputs.source_sha }}'
-          tar -xzf .temp/release/staging.tar.gz
           npm run deploy:production

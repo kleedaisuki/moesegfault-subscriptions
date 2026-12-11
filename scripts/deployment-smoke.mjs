@@ -5,16 +5,16 @@
  * User registration, email delivery, and redemption are acceptance journeys, not CI loops.
  */
 import assert from 'node:assert/strict';
+import { applicationModeFor } from './deployment-application-mode.mjs';
 
 const target = process.argv[2] ?? process.env.DEPLOYMENT_SMOKE_TARGET ?? 'staging';
 if (!['staging', 'production'].includes(target)) throw new Error('Smoke target must be staging or production.');
-const applicationMode = target === 'production' ? (process.env.PRODUCTION_APPLICATION_MODE ?? 'enabled') : 'enabled';
-if (!['enabled', 'paused'].includes(applicationMode)) throw new Error('Production application mode must be enabled or paused.');
+const applicationMode = applicationModeFor(target);
 const suffix = target === 'staging' ? '-staging' : '';
 const endpoints = {
   billing: `https://billing${suffix}.moesegfault.dev`,
   subscribe: `https://subscribe${suffix}.moesegfault.dev`,
-  ops: `https://subscribe-ops${suffix}.moesegfault.dev`,
+  decisions: `https://decisions${suffix}.moesegfault.dev`,
 };
 
 /** Bound initial-domain DNS propagation and edge rollout retries to at most 90 seconds. */
@@ -64,13 +64,17 @@ if (applicationMode === 'paused') {
   assert.ok(plans.includes('agents-go'), `${target} enables Agents applications`);
 }
 assert.equal((await request(`${endpoints.subscribe}/api/applications`)).status, 401, 'Applications require a customer session');
-assert.equal((await request(`${endpoints.ops}/healthz`)).status, 200, 'Ops health');
-assert.equal((await request(`${endpoints.ops}/api/ops/applications`)).status, 401, 'Ops review requires an operator session');
-assert.equal((await request(`${endpoints.billing}/v1/ops/applications`)).status, 401, 'Billing independently protects Ops routes');
 const post = { method: 'POST' };
+const decisions = await request(`${endpoints.decisions}/healthz`);
+assert.equal(decisions.status, 200, 'Decisions health');
+const health = await decisions.json();
+assert.equal(health.status, 'ok', 'Decisions storage is ready');
+assert.equal(health.service, 'decisions', 'Health belongs to Decisions');
+assert.equal((await request(`${endpoints.billing}/v1/subscription-application-decisions`, post)).status, 404, 'Decisions callback is private');
+assert.equal((await request(`${endpoints.billing}/v1/ops/applications`, {}, status => status === 401)).status, 404, 'Obsolete Billing review API is retired');
 assert.equal((await request(`${endpoints.subscribe}/api/activate`, post)).status, 401, 'Legacy customer activation requires a session');
 assert.equal((await request(`${endpoints.billing}/v1/activations`, post)).status, 401, 'Legacy activation requires an Identity token');
 const issuance = await request(`${endpoints.billing}/v1/admin/activation-codes`, post);
 assert.equal(issuance.status, 401, 'Legacy issuance requires the existing administrator credential');
 assert.equal((await issuance.json()).error_code, 'invalid_admin_key', 'Legacy issuance retains its error contract');
-process.stdout.write(`${target} application smoke passed: intake ${applicationMode}, protected review and legacy activation boundaries.\n`);
+process.stdout.write(`${target} application smoke passed: intake ${applicationMode}, Decisions health, private callback, and legacy activation boundaries.\n`);
