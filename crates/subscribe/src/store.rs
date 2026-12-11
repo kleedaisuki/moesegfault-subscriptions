@@ -1,5 +1,5 @@
 //! D1 persistence with atomic transaction consumption and opaque session hashes.
-use crate::crypto::hash;
+use crate::{applications::Portal, crypto::hash};
 use serde::Deserialize;
 use wasm_bindgen::JsValue;
 use worker::{Env, Request, Result};
@@ -28,6 +28,9 @@ pub struct Session {
     pub name: Option<String>,
     /// Short-lived access token forwarded only to Billing.
     pub access_token: String,
+    /// Fresh verified passkey assurance held only by the operator deployment.
+    #[serde(default)]
+    pub ops_id_token: Option<String>,
     /// Browser-readable anti-CSRF secret tied to this session.
     pub csrf: String,
     /// Previously validated external continuation.
@@ -47,12 +50,24 @@ pub fn cookie(req: &Request, name: &str) -> Result<Option<String>> {
 }
 
 /// Load a currently valid session. Expiration is enforced on every request.
-pub async fn session(req: &Request, env: &Env, now: i64) -> Result<Option<Session>> {
+pub async fn session(
+    req: &Request,
+    env: &Env,
+    now: i64,
+    portal: Portal,
+) -> Result<Option<Session>> {
     let Some(id) = cookie(req, "__Host-subscribe-session")? else {
         return Ok(None);
     };
-    env.d1("SESSIONS")?.prepare("SELECT session_hash,subject,name,access_token,csrf,return_to FROM subscribe_sessions WHERE session_hash=?1 AND expires_at>?2")
-        .bind(&[hash(&id).into(), JsValue::from_f64(now as f64)])?.first(None).await
+    let db = env.d1("SESSIONS")?;
+    let lookup = match portal {
+        Portal::Customer => db.prepare("SELECT session_hash,subject,name,access_token,csrf,return_to FROM subscribe_sessions WHERE session_hash=?1 AND expires_at>?2"),
+        Portal::Ops => db.prepare("SELECT session_hash,subject,name,access_token,csrf,return_to,ops_id_token FROM subscribe_sessions WHERE session_hash=?1 AND expires_at>?2 AND ops_id_token IS NOT NULL"),
+    };
+    lookup
+        .bind(&[hash(&id).into(), JsValue::from_f64(now as f64)])?
+        .first(None)
+        .await
 }
 
 /// Consume an authorization attempt once, atomically and only for its bound browser.

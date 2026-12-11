@@ -24,6 +24,23 @@ h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.25; letter-spacing: -.035
 .subscriptions-panel, .login-panel { grid-area: subscriptions; }
 .activation-panel { grid-area: activation; }
 .billing-panel { grid-area: billing; }
+.dashboard-with-applications { grid-template-areas: "subscriptions activation" "applications billing"; }
+.application-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+.application-review { margin-bottom: 24px; }
+.application-review h3 { margin-bottom: 8px; overflow-wrap: anywhere; }
+.application-review h3 small { font-weight: 400; margin-left: .5em; white-space: nowrap; }
+.application-review .return-link { margin: 12px 18px 0 0; }
+.application-review [role="status"] code, .application-row code { overflow-wrap: anywhere; }
+.application-history { grid-area: applications; }
+.application-row { display: flex; justify-content: space-between; gap: 12px; padding: 14px 0 4px; border-top: 1px solid var(--moe-border); }
+.application-row + .application-row { margin-top: 10px; }
+.application-row h3 { color: var(--moe-heading); font-size: 15px; font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
+.application-row p { margin: 2px 0; }
+.application-row-info { min-width: 0; }
+.application-row-actions { display: flex; flex: 0 0 auto; align-items: flex-end; justify-content: start; flex-direction: column; }
+.application-reason { font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.plan-action { color: var(--moe-accent-strong); }
+.portal-return { margin: 0 0 16px; }
 .panel { background: var(--moe-surface); border: 1px solid var(--moe-border); border-radius: 16px; padding: 24px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
 .section-heading h2 { font-size: 17px; margin: 0; color: var(--moe-heading); font-weight: 650; }

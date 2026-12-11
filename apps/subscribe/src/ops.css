@@ -1,0 +1,27 @@
+.ops-shell { max-width: 960px; padding-bottom: 48px; }
+.ops-shell .ops-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; }
+.ops-shell .ops-actions a { font-size: 13px; }
+.ops-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 20px; margin-bottom: 18px; }
+.ops-filters label { flex: 1 1 115px; margin: 0; min-width: 0; }
+.ops-filters select, .ops-filters input { display: block; width: 100%; max-width: none; margin-top: 5px; }
+.ops-lookup { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; flex: 2 1 300px; }
+.ops-lookup a { flex-shrink: 0; }
+.ops-queue-list { list-style: none; margin: 0; padding: 0; }
+.ops-queue-link { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1fr) auto auto; gap: 10px 18px; align-items: center; padding: 14px 0; border-top: 1px solid var(--moe-border); text-decoration: none; color: var(--moe-text); }
+.ops-queue-link:hover strong { color: var(--moe-accent-strong); text-decoration: underline; }
+.ops-queue-link code, .ops-queue-link time { color: var(--moe-text-soft); font-size: 12px; }
+.ops-queue-link code, .ops-facts code { overflow-wrap: anywhere; }
+.ops-queue-link .status-pill { justify-self: end; }
+.ops-facts { display: grid; margin: 0; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 14px 22px; }
+.ops-facts dt { color: var(--moe-text-soft); font-size: 12px; margin-bottom: 3px; }
+.ops-facts dd { margin: 0; font-size: 14px; }
+.ops-decision, .ops-delivery { margin-top: 22px; border-top: 1px solid var(--moe-border); padding-top: 18px; }
+.ops-decision textarea { display: block; resize: vertical; width: min(100%, 560px); box-sizing: border-box; margin-bottom: 12px; padding: 10px; background: var(--moe-surface-strong); border: 1px solid var(--moe-border); border-radius: 8px; color: var(--moe-text); font: inherit; }
+.ops-decision textarea:focus-visible { outline: 2px solid var(--moe-accent-strong); outline-offset: 3px; }
+.ops-delivery summary { cursor: pointer; color: var(--moe-text-soft); font-size: 13px; }
+.ops-delivery[open] .ops-facts { margin-top: 12px; }
+@media (max-width: 650px) {
+  .ops-queue-link { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+  .ops-queue-link code { grid-row: 2; grid-column: 1 / -1; }
+  .ops-queue-link time { grid-row: 3; grid-column: 1 / -1; }
+}

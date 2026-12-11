@@ -1,9 +1,11 @@
 //! Subscribe's same-origin BFF: opaque browser sessions and server-held OAuth tokens.
+mod applications;
 mod crypto;
 mod oidc;
 mod policy;
 mod store;
 
+use applications::Portal;
 use billing::auth::{ValidationPolicy, verify_token};
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -23,10 +25,14 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let mut req = req.clone_mut()?;
     let started = Date::now().as_millis();
     let incoming_parent = req.headers().get("traceparent")?;
-    let stored_parent = authorization_context(&env, &req.path(), req.method(), started)
-        .await
-        .ok()
-        .flatten();
+    let portal = Portal::from_env(&env);
+    let stored_parent = match portal {
+        Portal::Customer => authorization_context(&env, &req.path(), req.method(), started)
+            .await
+            .ok()
+            .flatten(),
+        Portal::Ops => None,
+    };
     let parent = preferred_trace_parent(stored_parent, incoming_parent);
     let parent_span = parent
         .as_deref()
@@ -39,10 +45,11 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let dynamic = path.starts_with("/api/")
         || path.starts_with("/auth/")
         || path == "/healthz"
-        || path.starts_with("/amail/authorize/");
+        || path.starts_with("/amail/authorize/")
+        || (portal == Portal::Ops && (path == "/ops" || applications::review_path(&path)));
     let operation = telemetry_operation(&path);
-    let trace_query = path == "/v1/service/amail/trace-query";
-    let result = route(req, &env, &ctx).await;
+    let trace_query = portal == Portal::Customer && path == "/v1/service/amail/trace-query";
+    let result = route(req, &env, &ctx, portal).await;
     let mut response = match result {
         Ok(response) => response,
         Err(Error::RustError(message)) if message == "ambiguous parameter" => {
@@ -79,17 +86,28 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
         .emit(&env, &ctx, response.status_code());
     }
-    let account = env.var("ACCOUNT_ORIGIN")?.to_string();
-    let parsed = url::Url::parse(&account)?;
-    if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != account {
-        return problem(503, "configuration_error", "Service unavailable.");
-    }
-    response.headers_mut().set("Content-Security-Policy",&format!("default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' {account}"))?;
+    let frame_ancestors = match portal {
+        Portal::Ops => {
+            response
+                .headers_mut()
+                .set("X-Robots-Tag", "noindex, nofollow")?;
+            "'none'".into()
+        }
+        Portal::Customer => {
+            let account = env.var("ACCOUNT_ORIGIN")?.to_string();
+            let parsed = url::Url::parse(&account)?;
+            if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != account {
+                return problem(503, "configuration_error", "Service unavailable.");
+            }
+            format!("'self' {account}")
+        }
+    };
+    response.headers_mut().set("Content-Security-Policy",&format!("default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors {frame_ancestors}"))?;
     Ok(response)
 }
 
 /// Dispatch a deliberately small API surface; caller-supplied identity headers are never forwarded.
-async fn route(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
+async fn route(mut req: Request, env: &Env, ctx: &Context, portal: Portal) -> Result<Response> {
     let url = req.url()?;
     let path = url.path();
     let now = Date::now().as_millis() as i64 / 1000;
@@ -97,60 +115,79 @@ async fn route(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
     if url.origin().ascii_serialization() != app {
         return problem(400, "invalid_origin", "Invalid request origin.");
     }
-    if path == "/v1/service/amail/trace-query" {
+    if portal == Portal::Customer && path == "/v1/service/amail/trace-query" {
         return trace_query(&mut req, env).await;
     }
     if path == "/healthz" {
         return Response::from_json(&json!({"status":"ok"}));
     }
     if req.method() == Method::Get && path == "/auth/login" {
-        return login(&req, env, now).await;
+        return login(&req, env, now, portal).await;
     }
     if req.method() == Method::Get && path == "/auth/callback" {
-        return match callback(&req, env, now).await {
+        return match callback(&req, env, now, portal).await {
             Ok(response) => Ok(response),
-            Err(_) => login_failure(env, None, None, "login_failed"),
+            Err(_) => login_failure(env, None, None, "login_failed", portal),
         };
     }
-    if req.method() == Method::Get && path == "/api/catalog" {
-        return proxy(&mut req, env, ctx, None, "/v1/plans").await;
+    if portal == Portal::Customer && req.method() == Method::Get {
+        match path {
+            "/api/catalog" => return proxy(&mut req, env, ctx, None, "/v1/plans").await,
+            "/api/applications/plans" => {
+                if !applications_enabled(env) {
+                    return Response::from_json(&json!({"plan_ids":[]}));
+                }
+                return proxy(&mut req, env, ctx, None, "/v1/applications/plans").await;
+            }
+            _ => {}
+        }
     }
     if !path.starts_with("/api/") && !path.starts_with("/auth/") {
+        if portal == Portal::Ops {
+            if matches!(req.method(), Method::Get | Method::Head) {
+                if path == "/" {
+                    return redirect("/ops");
+                }
+                if applications::ops_asset_path(path) {
+                    return assets(req, env).await;
+                }
+            }
+            return problem(404, "not_found", "Not found.");
+        }
         if path == "/account" && query(&url, "reconnect")? == Some("1".into()) {
             return redirect(&format!("{app}{ACCOUNT_RECONNECT_LOGIN}"));
         }
-        let response = env
-            .get_binding::<Fetcher>("ASSETS")?
-            .fetch_request(req)
-            .await?;
-        // Fetched response headers are immutable. workers-rs Headers::clone constructs
-        // new platform Headers, retaining cache metadata without buffering the body.
-        let headers = response.headers().clone();
-        return Ok(response.with_headers(headers));
+        return assets(req, env).await;
     }
-    let session = store::session(&req, env, now).await?;
+    let session = store::session(&req, env, now, portal).await?;
     if req.method() == Method::Get && path == "/api/session" {
-        let incoming = query(&url, "return_to")?;
-        let allowlist: Vec<String> =
-            serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
-        if incoming
-            .as_ref()
-            .is_some_and(|v| !policy::return_allowed(v, &allowlist))
-        {
-            return problem(400, "invalid_return_url", "Invalid destination.");
-        }
-        return Response::from_json(&match session {
-            None => json!({"authenticated":false}),
-            Some(s) => {
-                json!({"authenticated":true,"csrfToken":s.csrf,"user":{"sub":s.subject,"name":s.name},"returnTo":incoming.or(s.return_to)})
-            }
-        });
+        return session_response(session, env, &url, portal);
     }
     let Some(session) = session else {
         return problem(401, "authentication_required", "Sign in to continue.");
     };
     if req.method() != Method::Get && !csrf_valid(&req, &app, &session.csrf)? {
         return problem(403, "csrf_failed", "Refresh this page and try again.");
+    }
+    if portal == Portal::Customer
+        && path == "/api/applications"
+        && req.method() == Method::Post
+        && !applications_enabled(env)
+    {
+        return problem(
+            503,
+            "applications_paused",
+            "New applications are temporarily paused.",
+        );
+    }
+    if let Some(upstream) = portal.application_path(path, req.method()) {
+        return proxy(&mut req, env, ctx, Some(&session), &upstream).await;
+    }
+    if req.method() == Method::Post && path == "/auth/logout" {
+        return logout(&session, env).await;
+    }
+    if portal == Portal::Ops {
+        return problem(404, "not_found", "Not found.");
     }
     if let Some(upstream) = amail_authorization_path(path, req.method()) {
         return proxy(&mut req, env, ctx, Some(&session), &upstream).await;
@@ -163,20 +200,72 @@ async fn route(mut req: Request, env: &Env, ctx: &Context) -> Result<Response> {
         (Method::Post, "/api/activate") => {
             proxy(&mut req, env, ctx, Some(&session), "/v1/activations").await
         }
-        (Method::Post, "/auth/logout") => {
-            env.d1("SESSIONS")?
-                .prepare("DELETE FROM subscribe_sessions WHERE session_hash=?1")
-                .bind(&[session.session_hash.into()])?
-                .run()
-                .await?;
-            let mut response = Response::from_json(&json!({"ok":true}))?;
-            response
-                .headers_mut()
-                .append("Set-Cookie", &session_cookie("", 0))?;
-            Ok(response)
-        }
         _ => problem(404, "not_found", "Not found."),
     }
+}
+
+fn applications_enabled(env: &Env) -> bool {
+    env.var("APPLICATIONS_ENABLED")
+        .is_ok_and(|enabled| enabled.to_string() == "true")
+}
+
+async fn assets(req: Request, env: &Env) -> Result<Response> {
+    let response = env
+        .get_binding::<Fetcher>("ASSETS")?
+        .fetch_request(req)
+        .await?;
+    // Platform asset response headers are immutable; the clone retains cache metadata.
+    let headers = response.headers().clone();
+    Ok(response.with_headers(headers))
+}
+
+fn session_response(
+    session: Option<store::Session>,
+    env: &Env,
+    url: &url::Url,
+    portal: Portal,
+) -> Result<Response> {
+    let incoming = if portal == Portal::Customer {
+        let incoming = query(url, "return_to")?;
+        let allowlist: Vec<String> =
+            serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
+        if incoming
+            .as_ref()
+            .is_some_and(|value| !policy::return_allowed(value, &allowlist))
+        {
+            return problem(400, "invalid_return_url", "Invalid destination.");
+        }
+        incoming
+    } else {
+        None
+    };
+    let mut body = match session {
+        None => json!({"authenticated":false}),
+        Some(s) => json!({
+            "authenticated":true,
+            "csrfToken":s.csrf,
+            "user":{"sub":s.subject,"name":s.name},
+            "returnTo":incoming.or(s.return_to)
+        }),
+    };
+    if portal == Portal::Ops {
+        body["ops"] = json!(true);
+        body["environment"] = json!(env.var("ENVIRONMENT")?.to_string());
+    }
+    Response::from_json(&body)
+}
+
+async fn logout(session: &store::Session, env: &Env) -> Result<Response> {
+    env.d1("SESSIONS")?
+        .prepare("DELETE FROM subscribe_sessions WHERE session_hash=?1")
+        .bind(&[session.session_hash.clone().into()])?
+        .run()
+        .await?;
+    let mut response = Response::from_json(&json!({"ok":true}))?;
+    response
+        .headers_mut()
+        .append("Set-Cookie", &session_cookie("", 0))?;
+    Ok(response)
 }
 
 /// Raw request metadata is never persisted; closed typed spans expire after seven days.
@@ -482,10 +571,10 @@ fn amail_authorization_path(path: &str, method: Method) -> Option<String> {
 }
 
 /// Create browser-bound PKCE state; external continuation is data for the UI, never callback redirect.
-async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
+async fn login(req: &Request, env: &Env, now: i64, portal: Portal) -> Result<Response> {
     let url = req.url()?;
-    let path = query(&url, "path")?.unwrap_or_else(|| "/".into());
-    if !matches!(path.as_str(), "/" | "/account") && !hosted_authorization_path(&path) {
+    let path = query(&url, "path")?.unwrap_or_else(|| portal.home().into());
+    if !portal.accepts_login_path(&path) {
         return problem(400, "invalid_return_path", "Invalid destination.");
     }
     let return_to = query(&url, "return_to")?;
@@ -493,7 +582,7 @@ async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
         serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
     if return_to
         .as_ref()
-        .is_some_and(|v| !policy::return_allowed(v, &allowlist))
+        .is_some_and(|v| portal == Portal::Ops || !policy::return_allowed(v, &allowlist))
     {
         return problem(400, "invalid_return_url", "Invalid destination.");
     }
@@ -509,15 +598,22 @@ async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
             destination.query_pairs_mut().append_pair(key, &value);
         }
     }
-    for key in ["app", "plan"] {
-        if let Some(value) = query(&url, key)? {
-            if value.is_empty()
-                || value.len() > 128
-                || !value.bytes().all(|b| (33..=126).contains(&b))
-            {
-                return problem(400, "invalid_context", "Invalid subscription request.");
+    if portal == Portal::Customer {
+        for key in ["app", "plan"] {
+            if let Some(value) = query(&url, key)? {
+                if value.is_empty()
+                    || value.len() > 128
+                    || !value.bytes().all(|b| (33..=126).contains(&b))
+                {
+                    return problem(400, "invalid_context", "Invalid subscription request.");
+                }
+                destination.query_pairs_mut().append_pair(key, &value);
             }
-            destination.query_pairs_mut().append_pair(key, &value);
+        }
+        if path == "/account" && query(&url, "view")?.as_deref() == Some("activate") {
+            destination
+                .query_pairs_mut()
+                .append_pair("view", "activate");
         }
     }
     let local_path = format!(
@@ -528,10 +624,16 @@ async fn login(req: &Request, env: &Env, now: i64) -> Result<Response> {
             .map(|q| format!("?{q}"))
             .unwrap_or_default()
     );
-    let prompt = query(&url, "prompt")?;
-    if !login_prompt_valid(prompt.as_deref()) {
-        return problem(400, "invalid_prompt", "Invalid sign-in request.");
-    }
+    let prompt = match portal {
+        Portal::Ops => Some("login".into()),
+        Portal::Customer => {
+            let prompt = query(&url, "prompt")?;
+            if !login_prompt_valid(prompt.as_deref()) {
+                return problem(400, "invalid_prompt", "Invalid sign-in request.");
+            }
+            prompt
+        }
+    };
     let discovery = oidc::discover(env).await?;
     let state = crypto::random()?;
     let browser = crypto::random()?;
@@ -574,19 +676,19 @@ fn login_prompt_valid(prompt: Option<&str>) -> bool {
 }
 
 /// Consume state atomically, verify both token kinds, and create a bounded application session.
-async fn callback(req: &Request, env: &Env, now: i64) -> Result<Response> {
+async fn callback(req: &Request, env: &Env, now: i64, portal: Portal) -> Result<Response> {
     let url = req.url()?;
     let Some(state) = query(&url, "state")? else {
-        return login_failure(env, None, None, "login_failed");
+        return login_failure(env, None, None, "login_failed", portal);
     };
     let Some(browser) = store::cookie(req, "__Host-subscribe-login")? else {
-        return login_failure(env, None, None, "login_failed");
+        return login_failure(env, None, None, "login_failed", portal);
     };
     if query(&url, "iss")? != Some(env.var("ISSUER")?.to_string()) {
-        return login_failure(env, None, None, "login_failed");
+        return login_failure(env, None, None, "login_failed", portal);
     }
     let Some(tx) = store::consume(env, &state, &browser, now).await? else {
-        return login_failure(env, None, None, "login_failed");
+        return login_failure(env, None, None, "login_failed", portal);
     };
     if query(&url, "error")?.is_some() {
         return login_failure(
@@ -594,15 +696,17 @@ async fn callback(req: &Request, env: &Env, now: i64) -> Result<Response> {
             Some(&tx.local_path),
             tx.return_to.as_deref(),
             "login_denied",
+            portal,
         );
     }
-    match finish_callback(req, env, now, &tx).await {
+    match finish_callback(req, env, now, &tx, portal).await {
         Ok(response) if response.status_code() < 400 => Ok(response),
         _ => login_failure(
             env,
             Some(&tx.local_path),
             tx.return_to.as_deref(),
             "login_failed",
+            portal,
         ),
     }
 }
@@ -613,6 +717,7 @@ async fn finish_callback(
     env: &Env,
     now: i64,
     tx: &store::Login,
+    portal: Portal,
 ) -> Result<Response> {
     let url = req.url()?;
     let Some(code) = query(&url, "code")? else {
@@ -639,25 +744,52 @@ async fn finish_callback(
     if principal.subject != access.subject {
         return problem(401, "subject_mismatch", "Sign in again.");
     }
-    let expires = session_expiry(
-        crypto::verified_exp(&tokens.id_token)?,
-        crypto::verified_exp(&tokens.access_token)?,
-        now,
-    );
+    let claims = crypto::verified_claims(&tokens.id_token)?;
+    let id_expiry = claims["exp"]
+        .as_i64()
+        .ok_or_else(|| Error::RustError("invalid token expiry".into()))?;
+    let expires = session_expiry(id_expiry, crypto::verified_exp(&tokens.access_token)?, now);
+    let expires = match portal {
+        Portal::Customer => expires,
+        Portal::Ops => {
+            let Some(deadline) = applications::ops_session_deadline(&claims, now) else {
+                return problem(401, "passkey_required", "Sign in with a passkey.");
+            };
+            expires.min(deadline)
+        }
+    };
     if expires <= now {
         return problem(401, "session_expired", "Sign in again.");
     }
     let id = crypto::random()?;
     let csrf = crypto::random()?;
-    let claims = crypto::verified_claims(&tokens.id_token)?;
     let name = claims["name"]
         .as_str()
         .or_else(|| claims["preferred_username"].as_str())
         .filter(|v| !v.is_empty() && v.chars().count() <= 160 && !v.chars().any(char::is_control))
         .map(JsValue::from_str)
         .unwrap_or(JsValue::NULL);
-    env.d1("SESSIONS")?.prepare("INSERT INTO subscribe_sessions(session_hash,subject,name,access_token,csrf,return_to,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")
-        .bind(&[crypto::hash(&id).into(),principal.subject.into(),name,tokens.access_token.into(),csrf.into(),tx.return_to.as_deref().map(JsValue::from_str).unwrap_or(JsValue::NULL),JsValue::from_f64(expires as f64)])?.run().await?;
+    let db = env.d1("SESSIONS")?;
+    let mut args = vec![
+        crypto::hash(&id).into(),
+        principal.subject.into(),
+        name,
+        tokens.access_token.into(),
+        csrf.into(),
+        tx.return_to
+            .as_deref()
+            .map(JsValue::from_str)
+            .unwrap_or(JsValue::NULL),
+        JsValue::from_f64(expires as f64),
+    ];
+    let insert = match portal {
+        Portal::Customer => db.prepare("INSERT INTO subscribe_sessions(session_hash,subject,name,access_token,csrf,return_to,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7)"),
+        Portal::Ops => {
+            args.push(tokens.id_token.into());
+            db.prepare("INSERT INTO subscribe_sessions(session_hash,subject,name,access_token,csrf,return_to,expires_at,ops_id_token) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
+        }
+    };
+    insert.bind(&args)?.run().await?;
     // Reauthentication replaces the browser's prior session rather than leaving a live orphan.
     if let Some(old) = store::cookie(req, "__Host-subscribe-session")? {
         env.d1("SESSIONS")?
@@ -673,6 +805,7 @@ async fn finish_callback(
         Some(&tx.local_path),
         tx.return_to.as_deref(),
         &allowlist,
+        portal,
     )?;
     let mut response = redirect(location.as_str())?;
     response
@@ -690,11 +823,12 @@ fn login_failure(
     path: Option<&str>,
     return_to: Option<&str>,
     category: &str,
+    portal: Portal,
 ) -> Result<Response> {
     let app = env.var("APP_ORIGIN")?.to_string();
     let allowlist: Vec<String> =
         serde_json::from_str(&env.var("RETURN_URL_ALLOWLIST")?.to_string())?;
-    let location = recovery_location(&app, path, return_to, &allowlist, category)?;
+    let location = recovery_location(&app, path, return_to, &allowlist, category, portal)?;
     let mut response = redirect(&location)?;
     response
         .headers_mut()
@@ -709,8 +843,9 @@ fn recovery_location(
     return_to: Option<&str>,
     allowlist: &[String],
     category: &str,
+    portal: Portal,
 ) -> Result<String> {
-    let mut destination = portal_location(app, path, return_to, allowlist)?;
+    let mut destination = portal_location(app, path, return_to, allowlist, portal)?;
     let category = if category == "login_denied" {
         "login_denied"
     } else {
@@ -729,16 +864,19 @@ fn portal_location(
     path: Option<&str>,
     return_to: Option<&str>,
     allowlist: &[String],
+    portal: Portal,
 ) -> Result<url::Url> {
-    let path = path.filter(|path| policy::local_path(path)).unwrap_or("/");
+    let path = path
+        .filter(|path| policy::local_path(path))
+        .unwrap_or(portal.home());
     let mut destination = url::Url::parse(&format!("{app}{path}"))?;
-    if !matches!(destination.path(), "/" | "/account")
-        && !hosted_authorization_path(destination.path())
-    {
-        destination.set_path("/");
+    if !portal.accepts_login_path(destination.path()) {
+        destination.set_path(portal.home());
         destination.set_query(None);
     }
-    if let Some(value) = return_to.filter(|value| policy::return_allowed(value, allowlist)) {
+    if let Some(value) = return_to
+        .filter(|value| portal == Portal::Customer && policy::return_allowed(value, allowlist))
+    {
         destination
             .query_pairs_mut()
             .append_pair("return_to", value);
@@ -774,6 +912,13 @@ async fn proxy(
     if let Some(session) = session {
         init.headers
             .set("Authorization", &format!("Bearer {}", session.access_token))?;
+        if path.starts_with("/v1/ops/") {
+            let Some(assurance) = session.ops_id_token.as_deref() else {
+                return problem(401, "authentication_required", "Sign in with a passkey.");
+            };
+            init.headers
+                .set(applications::OPS_ASSURANCE_HEADER, assurance)?;
+        }
     }
     if req.method() != Method::Get {
         if req
@@ -784,7 +929,7 @@ async fn proxy(
         {
             return problem(415, "unsupported_media_type", "Use JSON.");
         }
-        if path == "/v1/activations" {
+        if matches!(path, "/v1/activations" | "/v1/applications") {
             let key = req.headers().get("Idempotency-Key")?.unwrap_or_default();
             if !policy::idempotency_key(&key) {
                 return problem(
@@ -1079,6 +1224,7 @@ mod tests {
             Some("/amail/authorize/opaque_authorization_identifier_123"),
             None,
             &[],
+            Portal::Customer,
         )
         .unwrap();
         assert_eq!(
@@ -1156,6 +1302,7 @@ mod tests {
             Some(&allowed[0]),
             &allowed,
             "login_denied",
+            Portal::Customer,
         )
         .unwrap();
         let url = url::Url::parse(&recovered).unwrap();
@@ -1177,6 +1324,7 @@ mod tests {
             Some("https://evil.test"),
             &allowed,
             "untrusted-error",
+            Portal::Customer,
         )
         .unwrap();
         assert_eq!(
@@ -1193,6 +1341,7 @@ mod tests {
             Some("/?app=demo&plan=basic&locale=zh-CN"),
             Some(&allowed[0]),
             &allowed,
+            Portal::Customer,
         )
         .unwrap();
         assert_eq!(
@@ -1215,8 +1364,34 @@ mod tests {
             Some("/account"),
             Some("https://evil.example"),
             &allowed,
+            Portal::Customer,
         )
         .unwrap();
         assert_eq!(query(&unregistered, "return_to").unwrap(), None);
+    }
+
+    #[test]
+    fn operator_login_recovers_the_same_review_without_accepting_external_continuations() {
+        let origin = "https://subscribe-ops.example";
+        let review = "/applications/abcdefghijklmnopqrstuvwxyzABCD01";
+        let allowed = vec!["https://account.example/subscriptions".to_owned()];
+        let recovered = recovery_location(
+            origin,
+            Some(review),
+            Some(&allowed[0]),
+            &allowed,
+            "login_failed",
+            Portal::Ops,
+        )
+        .unwrap();
+        let location = url::Url::parse(&recovered).unwrap();
+        assert_eq!(location.path(), review);
+        assert_eq!(query(&location, "return_to").unwrap(), None);
+        assert_eq!(
+            query(&location, "auth_error").unwrap().as_deref(),
+            Some("login_failed")
+        );
+        let fallback = portal_location(origin, Some("/account"), None, &[], Portal::Ops).unwrap();
+        assert_eq!(fallback.path(), "/ops");
     }
 }

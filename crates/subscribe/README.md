@@ -25,6 +25,12 @@ with Identity. Never publish this secret, tokens, callbacks, or session contents
   returned. A valid current `return_to` request parameter overrides a previous
   session continuation; invalid continuations are rejected even when signed in.
 - `GET /api/catalog`: public Billing plan registry.
+- `GET /api/applications/plans`: public requestable plan IDs. An unset
+  `APPLICATIONS_ENABLED` returns an empty list and keeps new submissions paused.
+- `GET /api/applications`, `POST /api/applications`, and
+  `GET /api/applications/{id}`: authenticated Billing application list, creation
+  and detail. Creation requires `Idempotency-Key`. A submitted application can be
+  withdrawn via `POST /api/applications/{id}/withdraw`.
 - `GET /api/billing`: current account and subscriptions.
 - `PUT /api/profile`: JSON BillingProfile replacement.
 - `POST /api/activate`: `{code}`, JSON plus `Idempotency-Key` (8–128 printable
@@ -35,8 +41,24 @@ with Identity. Never publish this secret, tokens, callbacks, or session contents
 All mutations require exact `Origin: APP_ORIGIN` and `X-CSRF-Token` from
 `/api/session`. Request body streaming stops at 16 KiB, irrespective of declared
 Content-Length. Browser authorization and user identity headers are discarded;
-only the stored server-side access token is sent to Billing. Billing problem
+customer routes send the stored server-side access token to Billing. Billing problem
 responses remain intact, including `x-moesegfault-correlation-id`.
+
+## Operator review
+
+The staging review Worker in `wrangler.subscribe.ops.jsonc` serves the same
+assets and binary on its own origin with `APP_ROLE=ops`, an independent Identity
+client and an independent sessions database. The browser requests
+`GET /api/ops/applications` or `GET /api/ops/applications/{id}` for review details
+and posts `approve` or `decline` to that fixed application path. A review deep link
+`/applications/{id}` survives top-level OIDC login; `/ops` opens the queue.
+
+The operator portal forces `prompt=login`, verifies passkey user verification and
+freshness from the signed nonce-bound ID token, and caps the session at the earlier
+verified credential expiration or five minutes after authentication. Only the server
+stores and forwards the ID token proof to Billing's operator routes. Billing
+independently checks the dedicated audience and operator roster. Operator pages
+disallow framing and expose only review actions through their Billing proxy.
 
 ## Session lifecycle and compatibility
 
