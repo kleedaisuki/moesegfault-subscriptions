@@ -11,7 +11,7 @@ function provider(change=()=>{},target='staging'){
   const requests=[];
   const fetcher=async(url,options)=>{
     requests.push({url,method:options.method,redirect:options.redirect});
-    const script=/moesegfault-(billing|subscribe)(?:-staging)?/.exec(url)?.[0];assert.ok(script);
+    const script=/moesegfault-(billing|subscribe-ops|subscribe)(?:-staging)?/.exec(url)?.[0];assert.ok(script);
     let result;
     if(url.includes('/deployments?'))result={deployments:[{id,strategy:'percentage',versions:[{version_id:id,percentage:100}]}]};
     else if(url.includes('/workers/workers/'))result={id,name:script,logpush:false,tail_consumers:[],observability:{enabled:false,logs:{enabled:false,invocation_logs:false},traces:{enabled:false},issues:{enabled:false}}};
@@ -24,7 +24,7 @@ function provider(change=()=>{},target='staging'){
 
 test('pinned Wrangler accepts explicit staging Issues-off without changing production intent',()=>{
   const {unstable_readConfig}=require('wrangler');
-  for(const service of ['billing','subscribe']){
+  for(const service of ['billing','subscribe','subscribe.ops']){
     const config=unstable_readConfig({config:`wrangler.${service}.jsonc`});
     assert.equal(config.observability.issues.enabled,false);
     assert.equal(config.observability.logs.enabled,false);
@@ -58,7 +58,11 @@ test('staging pipeline verifies independent capture settings after deploy and be
   const release=readFileSync(new URL('../deployment-release.mjs',import.meta.url),'utf8');
   assert.ok(release.indexOf("await import('./deployment-capture-readback.mjs')")>release.indexOf("wrangler('deploy'"));
   assert.ok(release.indexOf("await import('./deployment-capture-readback.mjs')")<release.indexOf("await import('./deployment-smoke.mjs')"));
-  assert.ok(release.includes('token: process.env.CLOUDFLARE_API_TOKEN, target}'));
+  assert.match(release,/token: process\.env\.CLOUDFLARE_API_TOKEN, target, includeOps: serviceNames\.includes\('subscribe-ops'\)/);
+  const {fetcher,requests}=provider();
+  const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher,includeOps:true});
+  assert.deepEqual(rows.map(row=>row.service),['billing','subscribe','subscribe-ops']);
+  assert.equal(requests.filter(row=>row.url.includes('/moesegfault-subscribe-ops-staging')).length,5);
 });
 
 test('read-only diagnosis preserves missing flags for all three sources without rebuilding or deploying',async()=>{
@@ -94,7 +98,7 @@ test('documented Issues section absence is off only with explicit root Logs and 
 
 test('production capture readback selects only production names and rejects unknown realms',async()=>{
   const {fetcher,requests}=provider(()=>{},'production');
-  const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'production'});
+  const rows=await verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'production',includeOps:true});
   assert.equal(rows.length,2);
   assert.ok(requests.every(row=>!row.url.includes('-staging')));
   await assert.rejects(()=>verifyCaptureSettings({account,token:'synthetic-token',fetcher,target:'unknown'}),/realm unverified/);

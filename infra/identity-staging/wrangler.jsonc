@@ -1,0 +1,12 @@
+{
+  "name": "moesegfault-identity-staging",
+  "compatibility_date": "2026-09-15",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "moesegfault-identity-staging",
+      "database_id": "c4042bd4-bb4a-4cf7-aa7f-04cf1a5d6ad9",
+      "migrations_dir": "."
+    }
+  ]
+}

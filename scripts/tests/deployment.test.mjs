@@ -36,6 +36,30 @@ test('static assets never swallow BFF APIs or OAuth callbacks', async () => {
   assert.equal(settings.vars.ACCOUNT_ORIGIN, 'https://account-staging.moesegfault.dev');
 });
 
+test('staging application routes have paired mail and independent operator identity', async () => {
+  const billing = await config('billing');
+  const subscribe = await config('subscribe');
+  const ops = await config('subscribe.ops');
+  const production = await config('billing.production');
+  const manifest = JSON.parse(await readFile(new URL('../../infra/subscribe-ops-staging-client.json', import.meta.url), 'utf8'));
+  assert.equal(subscribe.vars.APPLICATIONS_ENABLED, 'true');
+  assert.equal(ops.vars.APP_ROLE, 'ops');
+  assert.equal(billing.vars.SUBSCRIBE_CLIENT_ID, subscribe.vars.CLIENT_ID);
+  assert.equal(billing.vars.OPS_CLIENT_ID, ops.vars.CLIENT_ID);
+  assert.equal(billing.vars.OPS_APP_ORIGIN, ops.vars.APP_ORIGIN);
+  assert.ok(!JSON.parse(billing.vars.BILLING_AUDIENCES).includes(ops.vars.CLIENT_ID));
+  assert.notEqual(ops.d1_databases[0].database_id, subscribe.d1_databases[0].database_id);
+  assert.deepEqual(billing.services.find(service => service.binding === 'NOTIFICATIONS'), {
+    binding: 'NOTIFICATIONS', service: 'moesegfault-notifications-staging', entrypoint: 'NotificationsApi',
+  });
+  assert.ok(!production.services?.some(service => service.binding === 'NOTIFICATIONS'));
+  assert.equal(production.vars.REQUESTABLE_PLAN_IDS, undefined);
+  assert.equal(manifest.client_id, ops.vars.CLIENT_ID);
+  assert.deepEqual(manifest.redirect_uris, [{ uri: `${ops.vars.APP_ORIGIN}/auth/callback`, match_mode: 'exact' }]);
+  assert.equal(manifest.public_jwks[0].kid, ops.vars.CLIENT_KEY_ID);
+  assert.deepEqual(Object.keys(manifest.public_jwks[0]).sort(), ['alg', 'e', 'kid', 'kty', 'n', 'use']);
+});
+
 test('billing accepts only registered staging audience and valid deployment-owned plan', async () => {
   const settings = await config('billing');
   assert.equal(settings.d1_databases[0].binding, 'BILLING_DB');

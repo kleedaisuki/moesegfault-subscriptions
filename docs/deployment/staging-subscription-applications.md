@@ -1,0 +1,52 @@
+# Staging subscription applications
+
+This delivery adds the customer application home, the dedicated Ops approval host,
+and the Notifications binding to staging. The existing production configs and
+approval-client roster remain isolated. Existing mailed codes and legacy
+redemption endpoints continue to use their existing paths and persistence.
+
+| Resource | Staging identity |
+| --- | --- |
+| Customer | `subscribe-staging.moesegfault.dev`; `subscribe-staging` OIDC client |
+| Ops | `subscribe-ops-staging.moesegfault.dev`; `subscribe-ops-staging` OIDC client; independent Ops Worker and session D1 |
+| Billing | Existing staging Worker and D1; `NOTIFICATIONS` binds the staging `NotificationsApi` named entrypoint |
+
+## Provision and deploy
+
+1. Register only the public keys and exact callback in the [Ops manifest](../../infra/subscribe-ops-staging-client.json).
+   This repository owns the app-specific [audited staging overlay](../../infra/identity-staging), generated with
+   the Identity OAuth migration renderer. The separate Wrangler file addresses the
+   staging Identity D1 only; it is for `d1 migrations list/apply`, not a Worker
+   deployment. Verify the migration is the only pending file and read back the
+   client registration using the fixed client ID. Its private key belongs only to
+   the Ops BFF `CLIENT_PRIVATE_KEY_JWK` secret, passed on stdin.
+2. Billing uses the existing `ADMIN_EMAIL`. Provision a create-only, base64url
+   32-byte `APPLICATION_MAIL_OUTBOX_KEY` and a JSON `OPS_OPERATOR_SUBJECTS` secret
+   in staging Billing. The list contains only separately approved pairwise Ops
+   subjects; the ID is visible to the holder via their authenticated Ops session
+   after a verified passkey login. Use the existing staging roster as the source
+   for later changes and retain existing approved reviewers. An empty list
+   initializes an inert review role; it grants no review rights. Retain the mail
+   key until queued encrypted snapshots have settled. Never copy credentials
+   from one environment to the other.
+3. Use a candidate branch and `gh workflow run ci.yml --ref <candidate> -f delivery=staging-only`.
+   Staging release preflights the required binding names, applies additive
+   migrations, then deploys Billing, Ops, and the customer BFF in that order. Ops
+   and Subscribe share the immutable Wasm/frontend artifact. The deployment smoke
+   covers the applicant and review boundaries in addition to prior checks.
+
+## Verify and roll back
+
+In an authorized staging browser, apply as a known test customer, inspect the
+actual email in the configured administrator inbox, and open the review link as
+a different approved passkey reviewer. Verify that pending means no grant, and
+approval produces the same subscription in both the customer's status and Billing
+`/v1/me`. Repeat the request/approval to check the original receipt and period.
+Distinguish Billing outbox handoff, Notifications provider acceptance, and actual
+inbox receipt in the deployment record.
+
+To pause new applications, set Billing `APPLICATION_SUBMISSIONS_ENABLED=false` in
+the staging binding config while keeping the route variables and Ops deployment.
+Set Subscribe `APPLICATIONS_ENABLED=false` to restore the previous homepage. The
+queue, existing application history, and legacy activation remain available; keep
+the new runtime through settlement of already-created applications and mail events.

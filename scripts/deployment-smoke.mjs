@@ -44,3 +44,14 @@ assert.ok([200, 401].includes(session.status), 'Anonymous session is either safe
 const account = await request(`${endpoints.billing}/v1/me`);
 assert.equal(account.status, 401, 'Billing rejects missing subject credential');
 process.stdout.write(`${target} smoke passed: billing health, Subscribe HTML/CSP, guest session, protected billing.\n`);
+if (target === 'staging') {
+  const ops = 'https://subscribe-ops-staging.moesegfault.dev';
+  const available = await request(`${endpoints.subscribe}/api/applications/plans`);
+  assert.equal(available.status, 200, 'Application plan availability');
+  assert.ok((await available.json()).plan_ids.includes('agents-go'), 'Staging enables Agents applications');
+  assert.equal((await request(`${endpoints.subscribe}/api/applications`)).status, 401, 'Applications require a customer session');
+  assert.equal((await request(`${ops}/healthz`)).status, 200, 'Ops health');
+  assert.equal((await request(`${ops}/api/ops/applications`)).status, 401, 'Ops review requires an operator session');
+  assert.equal((await request(`${endpoints.billing}/v1/ops/applications`)).status, 401, 'Billing independently protects Ops routes');
+  process.stdout.write('staging application smoke passed: eligible plans, Ops health and protected customer/approval surfaces.\n');
+}

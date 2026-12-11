@@ -39,12 +39,12 @@ function noncontradictory(value){
   if(obs && (obs.enabled===true || obs.logs?.enabled===true || obs.traces?.enabled===true || obs.issues?.enabled===true))throw new Error('Staging capture legacy metadata contradicts current policy.');
 }
 
-/** Verify both fixed staging workers and return only sanitized flags plus immutable version IDs. */
-export async function verifyCaptureSettings({account,token,fetcher=fetch,target='staging'}){
+/** Verify environment-fixed Workers and return only sanitized flags plus immutable version IDs. */
+export async function verifyCaptureSettings({account,token,fetcher=fetch,target='staging',includeOps=false}){
   if(!/^[0-9a-f]{32}$/.test(account??'') || typeof token!=='string' || !token)throw new Error('Staging capture readback credentials unavailable.');
   if(!['staging','production'].includes(target))throw new Error('Capture realm unverified.');
   const results=[];
-  for(const service of ['billing','subscribe']){
+  for(const service of (target==='staging' && includeOps ? ['billing','subscribe','subscribe-ops'] : ['billing','subscribe'])){
     const script=`moesegfault-${service}${target==='staging'?'-staging':''}`;
     const before=serving(await read(account,token,`scripts/${script}/deployments?per_page=1&page=1`,fetcher));
     const worker=await read(account,token,`workers/${script}`,fetcher);
